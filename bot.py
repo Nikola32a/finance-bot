@@ -1,16 +1,14 @@
 """
-Финансовый AI-агент Telegram бот v5.7
+Бот "Долги и платежи" v6.0
+Упрощённая версия: только долги, регулярные долги, регулярные платежи (напоминания за день) и курс валют.
+Убрано: учёт трат, категории, бюджет, зарплата, цели, рассрочки, отчёты/аналитика, ИИ-советы, голосовой ввод трат.
+
 Семантика долгов: "дал Саше 500" = Саша должен МНЕ (я дал в долг)
                   "Саша вернул 500" = Саша отдал мне обратно
-                  "отдал Саше 500" = НЕ долг, это я заплатил/потратил
-
-ИЗМЕНЕНИЯ v5.7:
-- Просто число без описания (напр. "1650") → бот спрашивает категорию через инлайн-кнопки
-- quick_ callback использует название категории как описание
+                  "отдал Саше 500" = НЕ долг, это я заплатил/потратил (бот это игнорирует)
 """
-import os, logging, tempfile, json, re, asyncio
+import os, logging, tempfile, json, re, asyncio, time
 from datetime import datetime, timedelta, time as dtime
-from collections import defaultdict
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -25,49 +23,19 @@ from google.oauth2.service_account import Credentials
 import httpx
 
 # ── ENV ─────────────────────────────────────────────────────────────────────
-TELEGRAM_TOKEN    = os.getenv("TELEGRAM_TOKEN")
-GROQ_API_KEY      = os.getenv("GROQ_API_KEY")
-GOOGLE_SHEET_ID   = os.getenv("GOOGLE_SHEET_ID")
+TELEGRAM_TOKEN     = os.getenv("TELEGRAM_TOKEN")
+GROQ_API_KEY       = os.getenv("GROQ_API_KEY")
+GOOGLE_SHEET_ID    = os.getenv("GOOGLE_SHEET_ID")
 GOOGLE_CREDENTIALS = os.getenv("GOOGLE_CREDENTIALS")
-CHAT_ID           = os.getenv("CHAT_ID")
+CHAT_ID            = os.getenv("CHAT_ID")
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # ── КОНСТАНТЫ ────────────────────────────────────────────────────────────────
-DEFAULT_CATEGORIES = ["Еда / продукты", "Транспорт", "Развлечения", "Здоровье / аптека", "Никотин"]
-
-EMOJI_MAP = {
-    "Еда / продукты": "🍔", "Транспорт": "🚗", "Развлечения": "🎮",
-    "Здоровье / аптека": "💊", "Никотин": "🚬",
-    "Одежда": "👕", "Коммунальные": "🏠", "Подписки": "📺",
-    "Спорт": "💪", "Образование": "📚", "Путешествия": "✈️",
-}
-
-CURRENCY_SYMBOLS = {"UAH": "₴", "USD": "$", "EUR": "€"}
-
-MONTH_NAMES     = ["Январь","Февраль","Март","Апрель","Май","Июнь",
-                   "Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"]
-MONTH_NAMES_GEN = ["января","февраля","марта","апреля","мая","июня",
-                   "июля","августа","сентября","октября","ноября","декабря"]
-DAY_NAMES = ["Понедельник","Вторник","Среда","Четверг","Пятница","Суббота","Воскресенье"]
-
-EQUIVALENTS = [
-    (2000,"🍕 100 пицц"),(3000,"🎮 3 игры в Steam"),(5000,"✈️ билет в Европу"),
-    (8000,"📱 бюджетный смартфон"),(15000,"💻 ноутбук"),(25000,"📱 iPhone"),
-    (40000,"🏖 неделя на море"),(60000,"🚗 взнос на авто"),(100000,"🌍 отпуск мечты"),
-]
-
+CURRENCY_SYMBOLS = {"UAH": "₴", "USD": "$", "EUR": "€", "CZK": "Kč"}
 DAYS_LABELS = {1:"1 день",3:"3 дня",7:"1 неделю",14:"2 недели",21:"3 недели",30:"1 месяц"}
-
-# ── НЕ-ТРАТЫ: пополнение счёта, переводы ────────────────────────────────────
-NON_EXPENSE_PATTERNS = re.compile(
-    r"(пополн|поповн|закинул|закинув|перевод|переказ|transfer|зарядил|зачислен|поступил"
-    r"|пришло|получил|отримав|дохід|доход|зарплат|salary"
-    r"|пополнение\s+счет|поповнення\s+рахун)",
-    re.IGNORECASE
-)
 
 # ── ДОЛГОВЫЕ ПАТТЕРНЫ ────────────────────────────────────────────────────────
 DEBT_PATTERNS = re.compile(
@@ -81,59 +49,10 @@ DEBT_PATTERNS = re.compile(
     re.IGNORECASE
 )
 
-# ── ПАТТЕРН "ПРОСТО ЧИСЛО" ───────────────────────────────────────────────────
-JUST_NUMBER_PATTERN = re.compile(
-    r"^\s*(\d[\d\s]*(?:[.,]\d+)?(?:\s*к(?:р|ривень|уб)?|\s*тис(?:яч)?)?)\s*(?:₴|грн|грн\.?|uah)?\s*$",
-    re.IGNORECASE
-)
-def _parse_amount_str(s: str) -> float | None:
-    """Универсальный парсер суммы.
-    '2262,33' → 2262.33  |  '2003.33' → 2003.33  |  '1.500' → 1500  |  '3к' → 3000  |  '1 500' → 1500
-    Правила разделителей:
-      - точка с ровно 3 цифрами после → тысячный разделитель (1.500 → 1500)
-      - точка с 1-2 цифрами → дробная часть (2003.33 → 2003.33)
-      - запятая с ровно 3 цифрами → тысячный разделитель (1,500 → 1500)
-      - запятая с 1-2 цифрами → дробная часть (2262,33 → 2262.33)
-    """
-    s = s.strip()
-    s = re.sub(r"\s*(?:₴|грн\.?|uah)\s*$", "", s, flags=re.IGNORECASE).strip()
-    s_nospace = s.replace(" ", "")
-    mult = 1
-    if re.search(r"к(?:р|ривень|уб)?$|тис", s_nospace, re.IGNORECASE):
-        mult = 1000
-        s_nospace = re.sub(r"[кКтТис]+.*$", "", s_nospace, flags=re.IGNORECASE)
-
-    # Оба разделителя: европейский формат "1.500,50" или "1,500.50"
-    if "." in s_nospace and "," in s_nospace:
-        # Определяем какой идёт последним — тот дробный
-        last_dot = s_nospace.rfind(".")
-        last_comma = s_nospace.rfind(",")
-        if last_dot > last_comma:
-            # "1,500.50" — запятая тысячный, точка дробная
-            s_nospace = s_nospace.replace(",", "")
-        else:
-            # "1.500,50" — точка тысячный, запятая дробная
-            s_nospace = s_nospace.replace(".", "").replace(",", ".")
-    elif "," in s_nospace:
-        m = re.match(r"^(\d+),(\d+)$", s_nospace)
-        if m and len(m.group(2)) == 3:
-            s_nospace = s_nospace.replace(",", "")   # тысячный разделитель
-        else:
-            s_nospace = s_nospace.replace(",", ".")  # дробная часть
-    elif "." in s_nospace:
-        m = re.match(r"^(\d+)\.(\d+)$", s_nospace)
-        if m and len(m.group(2)) == 3:
-            s_nospace = s_nospace.replace(".", "")   # тысячный разделитель (1.500 → 1500)
-        # иначе оставляем как есть (2003.33 → 2003.33)
-    try:
-        return float(s_nospace) * mult
-    except:
-        return None
-# ── ВАЛЮТНЫЕ ПАТТЕРНЫ ─────────────────────────────────────────────────────────
 CURRENCY_AMOUNT_PATTERNS = re.compile(
     r"(\d[\d\s,\.]*)\s*"
-    r"(долар\w*|доллар\w*|бакс\w*|usd|\$|євро\w*|евро\w*|eur|€|фунт\w*|gbp|злот\w*|pln)"
-    r"|\bв\s+(долар\w*|доллар\w*|бакс\w*|usd|євро\w*|евро\w*|eur|фунт\w*|gbp|злот\w*|pln)\b",
+    r"(долар\w*|доллар\w*|бакс\w*|usd|\$|євро\w*|евро\w*|eur|€|фунт\w*|gbp|злот\w*|pln|крон\w*|kč|czk)"
+    r"|\bв\s+(долар\w*|доллар\w*|бакс\w*|usd|євро\w*|евро\w*|eur|фунт\w*|gbp|злот\w*|pln|крон\w*|kč|czk)\b",
     re.IGNORECASE
 )
 
@@ -145,13 +64,35 @@ def _detect_currency(text: str) -> str:
         return "USD"
     if re.search(r"євро\w*|евро\w*|eur\b|€", t):
         return "EUR"
+    if re.search(r"крон\w*|kč|czk\b", t):
+        return "CZK"
     return "UAH"
+
+def fmt(amt: float) -> str:
+    return f"{amt:,.0f}".replace(",", " ")
 
 # ── GOOGLE SHEETS ─────────────────────────────────────────────────────────────
 _gs_client = None
 _spreadsheet = None
-_records_cache: dict = {}
-CACHE_TTL = 60
+
+def _gs_retry(func, *args, retries=3, delay=1.5, **kwargs):
+    """Повторяет вызов Google Sheets API при сетевых сбоях/лимитах.
+    Критично при работе с ноутбука: вайфай моргнул / ноутбук заснул на секунду —
+    без ретрая запись просто терялась молча."""
+    global _gs_client, _spreadsheet
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            return func(*args, **kwargs)
+        except Exception as e:
+            last_err = e
+            logger.warning(f"_gs_retry: попытка {attempt}/{retries} не удалась: {e}")
+            if attempt < retries:
+                _gs_client = None
+                _spreadsheet = None
+                time.sleep(delay * attempt)
+    logger.error(f"_gs_retry: ВСЕ {retries} попытки провалились: {last_err}")
+    raise last_err
 
 def _get_gs_client():
     global _gs_client
@@ -169,36 +110,27 @@ def _get_spreadsheet():
         _spreadsheet = _get_gs_client().open_by_key(GOOGLE_SHEET_ID)
     return _spreadsheet
 
-def _get_worksheet(name="sheet1"):
-    sp = _get_spreadsheet()
-    return sp.sheet1 if name == "sheet1" else _worksheet_get_or_create(sp, name)
-
 def _worksheet_get_or_create(sp, name):
     try:
-        ws = sp.worksheet(name)
-    except:
-        ws = sp.add_worksheet(title=name, rows=200, cols=10)
-    _records_cache.pop(name, None)
-    return ws
+        return sp.worksheet(name)
+    except gspread.exceptions.WorksheetNotFound:
+        return sp.add_worksheet(title=name, rows=200, cols=10)
 
-def _cached_records(name="sheet1") -> list:
-    now = datetime.now(KYIV_TZ).timestamp()
-    if name in _records_cache:
-        ts, data = _records_cache[name]
-        if now - ts < CACHE_TTL:
-            return data
+def _get_worksheet(name: str):
+    sp = _get_spreadsheet()
+    return _worksheet_get_or_create(sp, name)
+
+def _get_or_add_col(sh, name: str) -> int:
+    """Находит колонку по имени, а если её нет в старой таблице — добавляет."""
+    headers = sh.row_values(1)
     try:
-        data = _get_worksheet(name).get_all_records()
-        _records_cache[name] = (now, data)
-        return data
-    except Exception as e:
-        logger.error(f"Cache read error ({name}): {e}")
-        return []
+        return headers.index(name) + 1
+    except ValueError:
+        col = len(headers) + 1
+        sh.update_cell(1, col, name)
+        return col
 
-def _invalidate(name="sheet1"):
-    _records_cache.pop(name, None)
-
-# ── НАСТРОЙКИ ────────────────────────────────────────────────────────────────
+# ── НАСТРОЙКИ (интервал напоминаний по умолчанию, расписания по долгам) ──────
 _settings: dict = {}
 
 def _settings_sheet():
@@ -216,288 +148,22 @@ def load_settings():
     except Exception as e:
         logger.error(f"load_settings: {e}")
 
-def save_setting(key: str, value: str):
+def save_setting(key: str, value: str) -> bool:
     _settings[key] = value
-    try:
+    def _do():
         sh = _settings_sheet()
         for i, r in enumerate(sh.get_all_records(), start=2):
             if r.get("Ключ") == key:
                 sh.update_cell(i, 2, value); return
         sh.append_row([key, value])
+    try:
+        _gs_retry(_do); return True
     except Exception as e:
-        logger.error(f"save_setting: {e}")
+        logger.error(f"save_setting: {e}"); return False
 
 def get_setting(key: str, default=None):
     return _settings.get(key, default)
 
-# ── КАТЕГОРИИ ─────────────────────────────────────────────────────────────────
-_user_categories: list = []
-
-def get_all_categories() -> list:
-    base = list(DEFAULT_CATEGORIES)
-    for uc in _user_categories:
-        if uc not in base:
-            base.append(uc)
-    return base
-
-def load_user_categories():
-    val = get_setting("user_categories")
-    if val:
-        try: _user_categories.extend(json.loads(val))
-        except: pass
-
-def save_user_category(cat: str, emoji: str = ""):
-    if cat not in _user_categories:
-        _user_categories.append(cat)
-        save_setting("user_categories", json.dumps(_user_categories))
-    if cat not in EMOJI_MAP:
-        EMOJI_MAP[cat] = emoji if emoji else get_category_emoji(cat)
-
-# ── РАСХОДЫ ──────────────────────────────────────────────────────────────────
-def get_sheet():
-    sh = _get_worksheet("sheet1")
-    if not sh.get_all_values():
-        sh.insert_row(["Дата","Сумма (₴)","Категория","Описание","Исходный текст"], 1)
-    return sh
-
-def get_all_records() -> list:
-    return _cached_records("sheet1")
-
-def get_sum_key(records: list) -> str:
-    if not records: return "Сумма (₴)"
-    for k in records[0]:
-        if "умм" in k or "сум" in k.lower(): return k
-    return list(records[0].keys())[1]
-
-def sum_records(records: list) -> float:
-    k = get_sum_key(records)
-    return sum(float(r[k]) for r in records if r.get(k))
-
-def fix_cat(cat: str, desc: str = "", keep_new: bool = False) -> str:
-    """Нормализует категорию. Категория "Другое" ЗАПРЕЩЕНА — всегда используем конкретную."""
-    cats = get_all_categories()
-
-    if not cat or cat.strip() == "":
-        return "Прочее"  # fallback — но не "Другое"
-    # Явно запрещаем "Другое"
-    if cat.strip().lower() in ("другое", "інше", "other"):
-        return "Прочее"
-    if cat in cats:
-        return cat
-    cat_low = cat.lower().strip()
-    for c in cats:
-        if cat_low in c.lower() or c.lower() in cat_low:
-            return c
-    if keep_new:
-        return cat.strip().capitalize()
-    return cat.strip().capitalize()  # всегда сохраняем конкретную категорию
-
-def validate_category(cat: str, desc: str = "") -> str:
-    # При сохранении используем keep_new=True — не ломаем новые категории
-    return fix_cat(cat, desc, keep_new=True)
-
-def save_expense(date, amount, category, description, raw_text):
-    category = validate_category(category, description)
-    get_sheet().append_row([date, amount, category, description, raw_text])
-    _invalidate("sheet1")
-
-def records_for_month(month: int, year: int, all_recs=None) -> list:
-    recs = all_recs or get_all_records()
-    result = []
-    for r in recs:
-        try:
-            d = datetime.strptime(r.get("Дата","")[:10], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)
-            if d.month == month and d.year == year: result.append(r)
-        except: pass
-    return result
-
-def get_current_month_records() -> list:
-    now = datetime.now(KYIV_TZ)
-    return records_for_month(now.month, now.year)
-
-def get_week_records() -> list:
-    week_ago = datetime.now(KYIV_TZ) - timedelta(days=7)
-    result = []
-    for r in get_all_records():
-        try:
-            d = datetime.strptime(r.get("Дата","")[:10], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)
-            if d >= week_ago: result.append(r)
-        except: pass
-    return result
-
-def get_today_records() -> list:
-    today = datetime.now(KYIV_TZ).strftime("%d.%m.%Y")
-    return [r for r in get_all_records() if r.get("Дата","").startswith(today)]
-
-# ── АНАЛИТИКА ────────────────────────────────────────────────────────────────
-def analyze_records(records: list) -> dict | None:
-    if not records: return None
-    sk = get_sum_key(records)
-    total = sum(float(r[sk]) for r in records if r.get(sk))
-    by_cat = defaultdict(float)
-    by_day = defaultdict(float)
-    by_desc = defaultdict(lambda: {"count":0,"total":0.0})
-    for r in records:
-        amt = float(r[sk]) if r.get(sk) else 0
-        cat = fix_cat(r.get("Категория","Другое"), r.get("Описание",""))
-        desc = r.get("Описание","").lower()
-        by_cat[cat] += amt
-        try:
-            d = datetime.strptime(r.get("Дата","")[:10], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)
-            by_day[DAY_NAMES[d.weekday()]] += amt
-        except: pass
-        if desc:
-            by_desc[desc]["count"] += 1
-            by_desc[desc]["total"] += amt
-    return {
-        "total": total, "count": len(records),
-        "by_category": dict(by_cat), "by_day": dict(by_day),
-        "leaks": {k:v for k,v in by_desc.items() if v["count"] >= 3},
-    }
-
-def get_category_emoji(cat: str) -> str:
-    if cat in EMOJI_MAP: return EMOJI_MAP[cat]
-    low = cat.lower()
-    emoji_hints = [
-        (["еда","продукт","кафе","ресторан","обед","пицца","суши","фаст","кухн","готовк"],"🍔"),
-        (["транспорт","такси","бензин","авто","машин","метро","автобус","мойк","запчаст"],"🚗"),
-        (["развлеч","игр","кино","steam","netflix","spotify","боулинг","клуб","концерт"],"🎮"),
-        (["здоров","аптека","врач","медиц","стоматолог","фитнес","спортзал","массаж","парикм","маникюр"],"💊"),
-        (["никотин","снюс","вейп","сигарет","кальян","zyn","velo"],"🚬"),
-        (["одежда","обувь","шопинг","одягу"],"👕"),
-        (["коммунальн","квартир","жкх","аренд","ипотек","кварплат"],"🏠"),
-        (["подписк","netflix","spotify","apple","google","онлайн"],"📺"),
-        (["образован","курс","книг","учеб","навчан","репетитор","школ","универ","институт"],"📚"),
-        (["путешеств","отпуск","авиа","билет","гостиниц","туризм","відпочин"],"✈️"),
-        (["спорт","трениров","зал","фитнес","йога","бассейн"],"💪"),
-        (["инвест","акци","крипт","накоплен","сбереж"],"📈"),
-        (["кафе","ресторан","бар","суши","пицца"],"🍽"),
-        (["подарок","подарун","праздник","день рожден"],"🎁"),
-        (["ремонт","стройк","инструмент","материал"],"🔧"),
-        (["связь","телефон","интернет","мобільн"],"📱"),
-        (["домашн","питомц","кот","собак","животн"],"🐾"),
-        (["красот","косметик","уход","парфюм"],"💄"),
-        (["алкогол","пиво","вино","бар"],"🍺"),
-    ]
-    for keywords, emoji in emoji_hints:
-        if any(k in low for k in keywords):
-            return emoji
-    first = low[0] if low else ""
-    misc = {"а":"🅰️","б":"💼","в":"💡","г":"🏪","д":"📋","е":"⚡","з":"🔑","и":"💎","к":"🛍",
-            "л":"🌿","м":"🎯","н":"🔔","о":"⭕","п":"📋","р":"🔴","с":"⭐","т":"🏷","у":"🎓",
-            "ф":"🔵","х":"🏠","ц":"💰","ч":"⏰","ш":"🛒","э":"⚙️","ю":"🌍","я":"🧩"}
-    return misc.get(first, "📋")
-
-def fmt(amt: float) -> str:
-    return f"{amt:,.0f}"
-
-def month_name(n: int, gen: bool = False) -> str:
-    mn = ["Январь","Февраль","Март","Апрель","Май","Июнь",
-          "Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"]
-    mn_gen = ["января","февраля","марта","апреля","мая","июня",
-              "июля","августа","сентября","октября","ноября","декабря"]
-    return (mn_gen if gen else mn)[n - 1]
-
-# ── БЮДЖЕТ / ЗАРПЛАТА ────────────────────────────────────────────────────────
-memory: dict = {}
-def get_salary_day(chat_id) -> int:
-    """Возвращает день зарплаты (1-31), по умолчанию 1."""
-    info = get_salary_info(chat_id)
-    if info and info.get("day"): return int(info["day"])
-    return 1
-
-def get_period_start(chat_id) -> datetime:
-    """Начало текущего зарплатного периода (день зарплаты текущего или прошлого месяца)."""
-    now = datetime.now(KYIV_TZ)
-    sal_day = get_salary_day(chat_id)
-    if now.day >= sal_day:
-        # Зарплата уже была в этом месяце
-        try:
-            return now.replace(day=sal_day, hour=0, minute=0, second=0, microsecond=0)
-        except ValueError:
-            return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    else:
-        # Зарплата ещё не была — берём прошлый месяц
-        first_of_month = now.replace(day=1)
-        prev_month_last = first_of_month - timedelta(days=1)
-        sal_day_clamped = min(sal_day, prev_month_last.day)
-        return prev_month_last.replace(day=sal_day_clamped, hour=0, minute=0, second=0, microsecond=0)
-
-def get_period_records(chat_id) -> list:
-    """Записи за текущий зарплатный период (от дня зарплаты до сегодня)."""
-    start = get_period_start(chat_id)
-    result = []
-    for r in get_all_records():
-        try:
-            d = datetime.strptime(r.get("Дата","")[:10], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)
-            if d >= start: result.append(r)
-        except: pass
-    return result
-
-def get_yesterday_records() -> list:
-    """Записи за вчерашний день."""
-    yesterday = (datetime.now(KYIV_TZ) - timedelta(days=1)).strftime("%d.%m.%Y")
-    return [r for r in get_all_records() if r.get("Дата","").startswith(yesterday)]
-
-def get_budget_status(chat_id):
-    val = get_setting(f"budget_{chat_id}")
-    if not val: return None
-    try: budget = float(val)
-    except: return None
-# Считаем от дня зарплаты
-    recs = get_period_records(chat_id)
-    spent = sum_records(recs)
-    left = budget - spent
-    period_start = get_period_start(chat_id)
-    now = datetime.now(KYIV_TZ)
-    days_in_period = (now - period_start).days + 1
-    return {
-        "budget": budget, "spent": spent, "left": left,
-        "percent": min(int(spent / budget * 100), 100),
-        "period_start": period_start,
-        "days_in_period": days_in_period,
-    }
-
-def get_salary_info(chat_id):
-    val = get_setting(f"salary_{chat_id}")
-    if not val: return None
-    try: return json.loads(val)
-    except: return None
-
-def set_salary_info(chat_id, day, amount=None):
-    save_setting(f"salary_{chat_id}", json.dumps({"day":day,"amount":amount}))
-
-def build_salary_status(chat_id) -> str | None:
-    info = get_salary_info(chat_id)
-    if not info: return None
-    now = datetime.now(KYIV_TZ)
-    day = info["day"]
-    amount = info.get("amount")
-    if now.day < day:
-        days_left = day - now.day
-        next_sal = now.replace(day=day)
-    else:
-        nm = (now.replace(day=1) + timedelta(days=32)).replace(day=1)
-        next_sal = nm.replace(day=min(day, 28))
-        days_left = (next_sal - now).days
-   # Траты считаем от дня зарплаты
-    spent = sum_records(get_period_records(chat_id))
-    period_start = get_period_start(chat_id)
-    lines = [f"💵 *День зарплаты — {day}-е число*\n"]
-    lines.append(f"📅 Период: с *{period_start.strftime('%d.%m')}*")
-    if days_left == 0: lines.append("🎉 *Сегодня зарплата!*")
-    elif days_left == 1: lines.append("⏰ *Завтра зарплата!*")
-    else: lines.append(f"📅 До зарплаты: *{days_left} дней* ({next_sal.strftime('%d')} {month_name(next_sal.month, True)})")
-    lines.append(f"\n💸 Потрачено за период: *{fmt(spent)} ₴*")
-    if amount:
-        left = amount - spent
-        lines.append(f"💰 Зарплата: *{fmt(amount)} ₴*")
-        lines.append(f"{'🟢' if left>0 else '🔴'} Осталось: *{fmt(left)} ₴*")
-        if days_left > 0 and left > 0:
-             lines.append(f"📊 Можно тратить: *{fmt(left/max(days_left,1))} ₴/день*")
-    return "\n".join(lines)
-
-# ── НАПОМИНАНИЯ ──────────────────────────────────────────────────────────────
 def get_reminder_interval(chat_id) -> timedelta:
     val = get_setting(f"reminder_interval_{chat_id}")
     return timedelta(days=int(val)) if val else timedelta(weeks=2)
@@ -510,111 +176,49 @@ def reminder_label(chat_id) -> str:
     days = int(val) if val else 14
     return DAYS_LABELS.get(days, f"{days} дней")
 
-# ── ФИНАНСОВЫЕ ЦЕЛИ ───────────────────────────────────────────────────────────
-goals: dict = {}
-goal_counter = [0]
-
-def _goals_sheet():
-    sh = _get_worksheet("Цели")
-    if not sh.get_all_values():
-        sh.insert_row(["ID","Название","Целевая сумма","Накоплено","Дата создания","Статус","Emoji"], 1)
-    return sh
-
-def load_goals():
-    try:
-        for r in _goals_sheet().get_all_records():
-            if r.get("Статус") != "активна": continue
-            gid = str(r["ID"])
-            goals[gid] = {
-                "name": r["Название"],
-                "target": float(r.get("Целевая сумма", 0)),
-                "saved": float(r.get("Накоплено", 0)),
-                "date": r["Дата создания"],
-                "emoji": r.get("Emoji","🎯"),
-            }
-            try: goal_counter[0] = max(goal_counter[0], int(r["ID"]))
-            except: pass
-    except Exception as e:
-        logger.error(f"load_goals: {e}")
-
-def save_goal_to_sheet(gid, name, target, saved, date, emoji="🎯"):
-    try: _goals_sheet().append_row([gid, name, target, saved, date, "активна", emoji])
-    except Exception as e: logger.error(f"save_goal: {e}")
-
-def update_goal_saved(gid, saved):
-    try:
-        sh = _goals_sheet()
-        for i, r in enumerate(sh.get_all_records(), start=2):
-            if str(r.get("ID")) == str(gid):
-                sh.update_cell(i, 4, saved); return
-    except Exception as e: logger.error(f"update_goal_saved: {e}")
-
-def close_goal(gid):
-    try:
-        sh = _goals_sheet()
-        for i, r in enumerate(sh.get_all_records(), start=2):
-            if str(r.get("ID")) == str(gid):
-                sh.update_cell(i, 6, "выполнена"); return
-    except Exception as e: logger.error(f"close_goal: {e}")
-
-def build_goal_bar(saved, target) -> str:
-    if target <= 0: return "░░░░░░░░░░"
-    pct = min(saved / target, 1.0)
-    filled = int(pct * 10)
-    return "█" * filled + "░" * (10 - filled)
-
-def build_goals_msg() -> str:
-    if not goals: return "🎯 Целей нет.\n\nДобавь: «Цель iPhone 25000» или «Цель Отпуск 50000»"
-    lines = ["🎯 *Мои финансовые цели:*\n"]
-    for gid, g in goals.items():
-        saved = g["saved"]
-        target = g["target"]
-        pct = min(int(saved / target * 100), 100) if target > 0 else 0
-        bar = build_goal_bar(saved, target)
-        left = max(target - saved, 0)
-        lines.append(f"{g['emoji']} *{g['name']}*")
-        lines.append(f"   [{bar}] {pct}%")
-        lines.append(f"   {fmt(saved)} / {fmt(target)} ₴ (ещё {fmt(left)} ₴)")
-        lines.append("")
-    return "\n".join(lines)
+def _arm_debt_reminder(job_queue, did: str, chat_id, when: timedelta):
+    """Планирует срабатывание И сохраняет АБСОЛЮТНОЕ время срабатывания в таблицу.
+    Критично: JobQueue живёт только в памяти процесса и слетает при любом
+    перезапуске бота (сон ноутбука, редеплой, краш). Без сохранённого срока
+    каждый рестарт откладывал бы напоминание заново на полный интервал вперёд —
+    и оно могло вообще никогда не дойти, если рестарты происходят чаще интервала."""
+    for job in job_queue.get_jobs_by_name(f"debt_{did}"):
+        job.schedule_removal()
+    due = datetime.now(KYIV_TZ) + when
+    save_setting(f"debt_reminder_due_{did}", due.isoformat())
+    job_queue.run_once(send_debt_reminder, when=when,
+        data={"debt_id":did,"chat_id":chat_id}, name=f"debt_{did}")
 
 # ── КУРС ВАЛЮТ ────────────────────────────────────────────────────────────────
 _rates_cache: dict = {}
 _rates_ts: float = 0
 _mono_cache: dict = {}
 _mono_ts: float = 0
-_obmen_cache: dict = {}
-_obmen_ts: float = 0
 _privat_cache: dict = {}
 _privat_ts: float = 0
-
-# ── КРЕДИТНЫЕ СТАВКИ ──────────────────────────────────────────────────────────
 _credit_rates_cache: dict = {}
 _credit_rates_ts: float = 0
 
 async def fetch_credit_rates() -> dict:
-    """Получает средние кредитные ставки НБУ (потребительские кредиты)."""
+    """Средние кредитные ставки — используются только для подсказки % при создании долга."""
     global _credit_rates_cache, _credit_rates_ts
     now_ts = datetime.now(KYIV_TZ).timestamp()
-    if _credit_rates_cache and now_ts - _credit_rates_ts < 86400:  # кэш 24 часа
+    if _credit_rates_cache and now_ts - _credit_rates_ts < 86400:
         return _credit_rates_cache
-    # Реальные средние ставки по данным НБУ (обновляются раз в сутки при запуске)
-    # UAH: потребительские кредиты ~28-35% годовых → 2.3-2.9% в мес
-    # USD: кредиты в долларах ~8-12% годовых → 0.67-1.0% в мес
     result = {
         "UAH": {"annual_min": 24, "annual_max": 36, "monthly_min": 2.0, "monthly_max": 3.0, "label": "₴"},
         "USD": {"annual_min": 8,  "annual_max": 14, "monthly_min": 0.67, "monthly_max": 1.17, "label": "$"},
+        "EUR": {"annual_min": 7,  "annual_max": 12, "monthly_min": 0.58, "monthly_max": 1.0, "label": "€"},
+        "CZK": {"annual_min": 8,  "annual_max": 13, "monthly_min": 0.67, "monthly_max": 1.08, "label": "Kč"},
     }
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            # НБУ публикует статистику кредитных ставок
             resp = await client.get(
                 "https://bank.gov.ua/NBUStatService/v1/statdirectory/InterestRates?json",
                 headers={"User-Agent": "Mozilla/5.0"}
             )
             if resp.status_code == 200:
                 data = resp.json()
-                # Ищем ставки по потребительским кредитам
                 uah_rates = [float(item.get("iRateS", 0)) for item in data
                              if item.get("ccy") == "UAH" and float(item.get("iRateS", 0)) > 5]
                 usd_rates = [float(item.get("iRateS", 0)) for item in data
@@ -651,7 +255,7 @@ async def fetch_nbu_rates() -> dict:
             return rates
     except Exception as e:
         logger.error(f"NBU rates: {e}")
-        return {"USD": 41.5, "EUR": 44.0}
+        return _rates_cache or {"USD": 41.5, "EUR": 44.0, "CZK": 1.8}
 
 async def convert_to_uah(amount: float, currency: str) -> float:
     if currency == "UAH": return amount
@@ -659,55 +263,26 @@ async def convert_to_uah(amount: float, currency: str) -> float:
     return amount * rates.get(currency, 1.0)
 
 async def fetch_monobank_rates() -> dict:
+    """Купить/продать по USD, EUR и CZK (коды ISO: USD=840, EUR=978, CZK=203)."""
     global _mono_cache, _mono_ts
     now = datetime.now(KYIV_TZ).timestamp()
     if _mono_cache and now - _mono_ts < 600: return _mono_cache
+    codes = {840: "USD", 978: "EUR", 203: "CZK"}
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             resp = await client.get("https://api.monobank.ua/bank/currency")
             data = resp.json()
             result = {}
             for item in data:
-                if item.get("currencyCodeB") == 980:
-                    if item.get("currencyCodeA") == 840: result["USD"] = item
-                    elif item.get("currencyCodeA") == 978: result["EUR"] = item
+                if item.get("currencyCodeB") == 980 and item.get("currencyCodeA") in codes:
+                    result[codes[item["currencyCodeA"]]] = item
             _mono_cache = result; _mono_ts = now
             return result
     except Exception as e:
         logger.error(f"monobank rates: {e}"); return {}
 
-async def fetch_obmen_rates() -> dict:
-    global _obmen_cache, _obmen_ts
-    now_ts = datetime.now(KYIV_TZ).timestamp()
-    if _obmen_cache and now_ts - _obmen_ts < 600: return _obmen_cache
-    import re as _re
-    SEARCH_KEYS = {"USD": ["USD", "Долар", "Dollar", "$"]}
-    def _parse_rates_from_html(html: str) -> dict:
-        result = {}
-        num_pat = _re.compile(r"(\d{2,3}[.,]\d{1,4})")
-        for cur, keys in SEARCH_KEYS.items():
-            for key in keys:
-                idx = html.find(key)
-                if idx < 0: continue
-                chunk = html[idx:idx + 600]
-                nums = [float(n.replace(",",".")) for n in num_pat.findall(chunk) if 30 < float(n.replace(",",".")) < 200]
-                if len(nums) >= 2:
-                    result[cur] = {"buy": nums[1], "sale": nums[0]}; break
-        return result
-    try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
-            resp = await client.get("https://obmen24.com.ua/uk/lviv", headers={"User-Agent":"Mozilla/5.0"})
-            if resp.status_code != 200: raise ValueError(f"obmen24 status {resp.status_code}")
-            result = _parse_rates_from_html(resp.text)
-        if result and "USD" in result:
-            _obmen_cache = result; _obmen_ts = now_ts
-            logger.info(f"obmen24 parsed USD: {result}")
-            return result
-        raise ValueError("obmen24 USD parse empty")
-    except Exception as e:
-        logger.error(f"obmen24 USD rates: {e}"); return {}
-
 async def fetch_privat_rates() -> dict:
+    """Наличный курс ПриватБанка: USD, EUR, CZK (если банк её публикует)."""
     global _privat_cache, _privat_ts
     now = datetime.now(KYIV_TZ).timestamp()
     if _privat_cache and now - _privat_ts < 600: return _privat_cache
@@ -718,7 +293,7 @@ async def fetch_privat_rates() -> dict:
             result = {}
             for item in data:
                 ccy = item.get("ccy","")
-                if ccy in ("USD","EUR"):
+                if ccy in ("USD","EUR","CZK"):
                     result[ccy] = {"buy": float(item.get("buy",0)), "sale": float(item.get("sale",0))}
             _privat_cache = result; _privat_ts = now
             return result
@@ -726,29 +301,39 @@ async def fetch_privat_rates() -> dict:
         logger.error(f"privat rates: {e}"); return {}
 
 async def build_rates_msg() -> str:
-    nbu, mono, obmen, privat = await asyncio.gather(
-        fetch_nbu_rates(), fetch_monobank_rates(), fetch_obmen_rates(), fetch_privat_rates())
+    nbu, mono, privat = await asyncio.gather(
+        fetch_nbu_rates(), fetch_monobank_rates(), fetch_privat_rates())
     now = datetime.now(KYIV_TZ).strftime("%H:%M")
     lines = [f"💱 *Курс валют* _{now}_\n"]
-    def v(d, key, fallback="  — "):
-        val = d.get(key)
+    def v(val, fallback="  — "):
         return f"{float(val):.2f}" if val else fallback
+
     for cur, flag in [("USD","🇺🇸"),("EUR","🇪🇺")]:
         mono_d = mono.get(cur, {})
-        if cur == "USD":
-            src_d = obmen.get("USD",{}) if "USD" in obmen else privat.get("USD",{})
-            src_name = "obmen24" if "USD" in obmen else "Приват"
-        else:
-            src_d = privat.get("EUR",{}); src_name = "Приват"
+        privat_d = privat.get(cur, {})
         lines.append(
             f"{flag} *{cur}*\n"
-            f"`{'':1}{'':7}{'Моно':>6}  {src_name:>9}`\n"
-            f"`{'':1}{'Купить':<7}{v(mono_d,'rateSell'):>7}  {v(src_d,'sale'):>7}`\n"
-            f"`{'':1}{'Продать':<7}{v(mono_d,'rateBuy'):>7}  {v(src_d,'buy'):>7}`"
+            f"`{'':1}{'':7}{'Моно':>6}  {'Приват':>9}`\n"
+            f"`{'':1}{'Купить':<7}{v(mono_d.get('rateSell')):>7}  {v(privat_d.get('sale')):>7}`\n"
+            f"`{'':1}{'Продать':<7}{v(mono_d.get('rateBuy')):>7}  {v(privat_d.get('buy')):>7}`"
         )
+
+    # Чешская крона: ни Приват (его публичный API её вообще не отдаёт), ни Моно
+    # (даёт только справочный кросс-курс, а не реальную куплю/продажу) не торгуют
+    # ей как обычной наличкой — поэтому показываем то, что реально есть.
+    czk_mono = mono.get("CZK", {})
+    czk_ref = czk_mono.get("rateBuy") or czk_mono.get("rateSell") or czk_mono.get("rateCross")
+    czk_nbu = nbu.get("CZK")
+    if czk_ref or czk_nbu:
+        parts = []
+        if czk_ref: parts.append(f"Моно: {v(czk_ref)}")
+        if czk_nbu: parts.append(f"НБУ: {v(czk_nbu)}")
+       
+    if nbu.get("USD") or nbu.get("EUR"):
+        lines.append(f"🏛 *НБУ *\n`USD: {v(nbu.get('USD'))}   EUR: {v(nbu.get('EUR'))}   CZK: {v(nbu.get('CZK'))}`")
     return "\n\n".join(lines)
 
-# ── КОНТЕКСТ РАЗГОВОРА ───────────────────────────────────────────────────────
+# ── КОНТЕКСТ РАЗГОВОРА (чтобы "ещё 500" понималось после "дал Саше 500") ────
 _conv_context: dict = {}
 
 def get_ctx(chat_id) -> dict:
@@ -771,10 +356,13 @@ def _debts_sheet():
 
 def load_debts():
     try:
-        sym_map = {"₴":"UAH","$":"USD","€":"EUR"}
+        sym_map = {"₴":"UAH","$":"USD","€":"EUR","Kč":"CZK"}
         rows = _debts_sheet().get_all_records()
         logger.info(f"load_debts: найдено {len(rows)} записей")
-        for r in rows:
+    except Exception as e:
+        logger.error(f"load_debts: не удалось прочитать таблицу: {e}"); return
+    for r in rows:
+        try:
             if r.get("Статус") != "активен": continue
             did = str(r["ID"])
             raw = r["Сумма"]
@@ -795,61 +383,60 @@ def load_debts():
             debts[did] = {"name":r["Кому"],"amounts":amounts,"date":r["Дата"],"note":r.get("Примечание",""),"interest":interest}
             try: debt_counter[0] = max(debt_counter[0], int(r["ID"]))
             except: pass
-        logger.info(f"load_debts: загружено активных долгов: {len(debts)}")
-    except Exception as e:
-        logger.error(f"load_debts: {e}")
+        except Exception as e:
+            logger.error(f"load_debts: пропускаю кривую строку {r}: {e}")
+    logger.info(f"load_debts: загружено активных долгов: {len(debts)}")
 
-def save_debt(did, name, amounts, date, note="", interest=0.0):
+def save_debt(did, name, amounts, date, note="", interest=0.0) -> bool:
     amt_str = amounts_str(amounts)
-    try:
+    def _do():
         _debts_sheet().append_row([did, name, amt_str, date, "активен", note, interest])
-        logger.info(f"save_debt: ID={did}, имя={name}, сумма={amt_str}, дата={date}, процент={interest}")
-    except Exception as e:
-        logger.error(f"save_debt: {e}")
-
-def mark_paid(did):
     try:
+        _gs_retry(_do)
+        logger.info(f"save_debt: ID={did}, имя={name}, сумма={amt_str} — ЗАПИСАНО")
+        return True
+    except Exception as e:
+        logger.error(f"save_debt: НЕ УДАЛОСЬ записать долг {did}/{name}: {e}")
+        return False
+
+def mark_paid(did) -> bool:
+    def _do():
         sh = _debts_sheet()
         for i, r in enumerate(sh.get_all_records(), start=2):
             if str(r.get("ID")) == str(did):
                 sh.update_cell(i, 5, "погашен"); return
-    except Exception as e: logger.error(f"mark_paid: {e}")
-
-def update_debt_amounts(did, new_amounts):
+        raise RuntimeError(f"долг {did} не найден в таблице")
     try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"mark_paid: {e}"); return False
+
+def update_debt_amounts(did, new_amounts) -> bool:
+    def _do():
         sh = _debts_sheet()
         for i, r in enumerate(sh.get_all_records(), start=2):
             if str(r.get("ID")) == str(did):
                 sh.update_cell(i, 3, amounts_str(new_amounts)); return
-    except Exception as e: logger.error(f"update_debt_amounts: {e}")
-
-def update_debt_interest(did, interest: float):
-    """Сохраняет процентную ставку долга в Google Sheets по имени колонки «Процент»."""
+        raise RuntimeError(f"долг {did} не найден в таблице")
     try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"update_debt_amounts: {e}"); return False
+
+def update_debt_interest(did, interest: float) -> bool:
+    def _do():
         sh = _debts_sheet()
-        headers = sh.row_values(1)
-        # Ищем колонку "Процент" по имени (надёжнее чем по номеру)
-        try:
-            interest_col = headers.index("Процент") + 1
-        except ValueError:
-            # Колонки нет — добавляем
-            interest_col = len(headers) + 1
-            sh.update_cell(1, interest_col, "Процент")
+        interest_col = _get_or_add_col(sh, "Процент")
         for i, r in enumerate(sh.get_all_records(), start=2):
             if str(r.get("ID")) == str(did):
-                sh.update_cell(i, interest_col, interest)
-                logger.info(f"update_debt_interest: долг {did} → {interest}%/мес (col {interest_col})")
-                return
-        logger.warning(f"update_debt_interest: долг {did} не найден в таблице")
+                sh.update_cell(i, interest_col, interest); return
+        raise RuntimeError(f"долг {did} не найден в таблице")
+    try:
+        _gs_retry(_do); return True
     except Exception as e:
-        logger.error(f"update_debt_interest: {e}")
+        logger.error(f"update_debt_interest: {e}"); return False
 
 def calc_debt_with_interest(principal: float, interest_monthly: float, days: int) -> tuple[float, float]:
-    """Считает сложный процент (compound).
-    interest_monthly — % в месяц (напр. 3.0 = 3%).
-    Возвращает (total_with_interest, accrued).
-    Формула: P * (1 + r/30)^days, где r = interest/100
-    """
     if not interest_monthly or days <= 0:
         return principal, 0.0
     daily_rate = interest_monthly / 100 / 30
@@ -864,10 +451,11 @@ def format_amounts(amounts: list) -> str:
     parts = [f"*{a['amount']:,.0f} {CURRENCY_SYMBOLS.get(a.get('currency','UAH'),'₴')}*" for a in amounts]
     return " + ".join(parts)
 
-def build_debts_msg() -> str:
+async def build_debts_msg() -> str:
     if not debts: return "✅ Активных долгов нет!"
     lines = ["💸 *Мне должны:*\n"]
-    totals: dict = defaultdict(float)  # итог с процентами
+    totals: dict = {"UAH": 0.0, "USD": 0.0, "EUR": 0.0, "CZK": 0.0}   # с учётом процентов, по валютам
+    uah_equivalent = 0.0                                   # итог в пересчёте на грн по курсу НБУ
     for d in debts.values():
         try:
             days_ago = (datetime.now(KYIV_TZ) - datetime.strptime(d["date"], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)).days
@@ -886,149 +474,319 @@ def build_debts_msg() -> str:
                 total, accrued = calc_debt_with_interest(principal, interest, days_ago)
                 accrued_str += (f"\n   📈 Начислено: *+{fmt(accrued)} {sym}*"
                                 f"\n   💰 Итого с %: *{fmt(total)} {sym}*")
-                totals[cur] += total
+                total_for_sum = total
             else:
-                totals[cur] += principal
+                total_for_sum = principal
+            totals[cur] = totals.get(cur, 0.0) + total_for_sum
+            uah_equivalent += await convert_to_uah(total_for_sum, cur)
         lines.append(f"👤 *{d['name']}* — {format_amounts(ams)}{note}{interest_str}")
         lines.append(f"   📅 {d['date']} ({days_ago} дн. назад){accrued_str}")
-    if totals:
-        lines.append("")
-        for cur in ["USD", "EUR", "UAH"]:
-            if cur in totals:
-                sym = CURRENCY_SYMBOLS[cur]
-                lines.append(f"💰 Итого в {sym}: *{fmt(totals[cur])} {sym}*")
+    lines.append("")
+    lines.append("💰 *Итого по валютам:*")
+    for cur in ["UAH", "USD", "EUR", "CZK"]:
+        if totals.get(cur):
+            sym = CURRENCY_SYMBOLS[cur]
+            lines.append(f"   {sym} {cur}: *{fmt(totals[cur])} {sym}*")
+
+    rates = await fetch_nbu_rates()
+    lines.append(f"\n🇺🇦 *Всего в пересчёте на грн: {fmt(uah_equivalent)} ₴*")
+    if any(totals.get(c) for c in ("USD","EUR","CZK")):
+        rate_note = " + ".join(
+            f"{CURRENCY_SYMBOLS[c]}={rates.get(c,0):.2f}₴" for c in ("USD","EUR","CZK") if totals.get(c)
+        )
+        lines.append(f"_(курс НБУ: {rate_note})_")
+
+    czk_rate = rates.get("CZK")
+    if czk_rate:
+        czk_equivalent = uah_equivalent / czk_rate
+        lines.append(f"🇨🇿 *В чешских кронах: {fmt(czk_equivalent)} Kč*")
+        lines.append(f"_(курс НБУ: Kč={czk_rate:.2f}₴)_")
     return "\n".join(lines)
 
-# ── РАССРОЧКА ─────────────────────────────────────────────────────────────────
-installments: dict = {}
-installment_counter = [0]
+# ── РЕГУЛЯРНЫЕ ДОЛГИ (напр. "Саня скидывает 2000 каждый месяц") ─────────────
+recurring_debts: dict = {}
+_recurring_debts_counter = [0]
 
-def _installments_sheet():
-    sh = _get_worksheet("Рассрочка")
+def _recurring_debts_sheet():
+    sh = _get_worksheet("Регулярные долги")
     if not sh.get_all_values():
-        sh.insert_row(["ID","Название","Общая сумма","Ежемесячный платёж","Выплачено","Осталось платежей","Дата начала","Статус"], 1)
+        sh.insert_row(["ID","Кому","Сумма","День","Примечание","Статус","Последнее начисление","Валюта"], 1)
     return sh
 
-def load_installments():
+def _safe_float(val, default=0.0) -> float:
+    """Достаёт число даже из подпорченной строки вроде '2000 ₴' или '2 000,50'."""
+    try: return float(val)
+    except (TypeError, ValueError):
+        m = re.search(r"[\d.,]+", str(val).replace(" ",""))
+        if m:
+            try: return float(m.group(0).replace(",", "."))
+            except ValueError: pass
+        return default
+
+def _safe_int(val, default=1) -> int:
+    try: return int(val)
+    except (TypeError, ValueError):
+        m = re.search(r"\d+", str(val))
+        return int(m.group(0)) if m else default
+
+def load_recurring_debts():
     try:
-        rows = _installments_sheet().get_all_records()
-        logger.info(f"load_installments: найдено {len(rows)} записей")
-        for r in rows:
-            status = str(r.get("Статус","")).strip().lower()
-            if status not in ("активна", "активен", "active"): continue
-            iid = str(r["ID"])
-            installments[iid] = {
-                "name": r["Название"],
-                "total": float(r.get("Общая сумма", 0)),
-                "monthly": float(r.get("Ежемесячный платёж", 0)),
-                "paid": float(r.get("Выплачено", 0)),
-                "payments_left": int(r.get("Осталось платежей", 0)),
-                "date": r["Дата начала"],
-            }
-            try: installment_counter[0] = max(installment_counter[0], int(r["ID"]))
-            except: pass
-        logger.info(f"load_installments: загружено {len(installments)} активных рассрочек")
+        rows = _recurring_debts_sheet().get_all_records()
+        logger.info(f"load_recurring_debts: найдено {len(rows)} записей")
     except Exception as e:
-        logger.error(f"load_installments: {e}")
+        logger.error(f"load_recurring_debts: не удалось прочитать таблицу: {e}"); return
+    for r in rows:
+        try:
+            status = str(r.get("Статус","")).strip().lower()
+            if status not in ("активен", "активна", "active"): continue
+            rid = str(r["ID"])
+            day = _safe_int(r.get("День", 1))
+            if not 1 <= day <= 31: day = 1
+            recurring_debts[rid] = {
+                "name": r["Кому"],
+                "amount": _safe_float(r.get("Сумма", 0)),
+                "day": day,
+                "currency": str(r.get("Валюта","") or "UAH").upper(),
+                "note": r.get("Примечание","") or "",
+                "last_fired": str(r.get("Последнее начисление","") or ""),
+            }
+            try: _recurring_debts_counter[0] = max(_recurring_debts_counter[0], int(r["ID"]))
+            except: pass
+        except Exception as e:
+            logger.error(f"load_recurring_debts: пропускаю кривую строку {r}: {e}")
+    logger.info(f"load_recurring_debts: загружено {len(recurring_debts)} регулярных долгов")
 
-def save_installment_to_sheet(iid, name, total, monthly, paid, payments_left, date):
-    try: _installments_sheet().append_row([iid, name, total, monthly, paid, payments_left, date, "активна"])
-    except Exception as e: logger.error(f"save_installment: {e}")
-
-def update_installment_in_sheet(iid, paid, payments_left, status="активна"):
+def save_recurring_debt_to_sheet(rid, name, amount, day, currency="UAH", note="") -> bool:
+    """Пишем всю строку ЗА ОДИН append_row, с колонками по их реальным позициям
+    в таблице. Раньше сумма/валюта дописывались вторым отдельным update_cell
+    по номеру «последней строки», а он считался через повторный get_all_values() —
+    из-за задержки согласованности Google Sheets это иногда попадало не в ту
+    строку/колонку и портило таблицу (сумма пропадала, валюта уезжала не туда)."""
+    def _do():
+        sh = _recurring_debts_sheet()
+        needed = ["ID","Кому","Сумма","День","Примечание","Статус","Последнее начисление","Валюта"]
+        col_of = {col_name: _get_or_add_col(sh, col_name) for col_name in needed}
+        values = {"ID":rid, "Кому":name, "Сумма":amount, "День":day, "Примечание":note,
+                  "Статус":"активен", "Последнее начисление":"", "Валюта":currency}
+        width = max(col_of.values())
+        row = [""] * width
+        for col_name, val in values.items():
+            row[col_of[col_name] - 1] = val
+        sh.append_row(row)
     try:
-        sh = _installments_sheet()
-        for i, r in enumerate(sh.get_all_records(), start=2):
-            if str(r.get("ID")) == str(iid):
-                sh.update_cell(i, 5, paid)
-                sh.update_cell(i, 6, payments_left)
-                sh.update_cell(i, 8, status)
-                return
-    except Exception as e: logger.error(f"update_installment: {e}")
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"save_recurring_debt: {e}"); return False
 
-def build_installments_msg() -> str:
-    if not installments:
-        return "💳 Активных рассрочек нет.\n\nДобавь: «Рассрочка Колёса 12000 на 12 месяцев 1000»"
-    lines = ["💳 *Мои рассрочки:*\n"]
-    for iid, inst in installments.items():
-        paid, total, monthly, pl = inst["paid"], inst["total"], inst["monthly"], inst["payments_left"]
-        pct = min(int(paid / total * 100), 100) if total > 0 else 0
-        bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
-        lines.append(f"💳 *{inst['name']}*")
-        lines.append(f"   [{bar}] {pct}%")
-        lines.append(f"   Выплачено: {fmt(paid)} / {fmt(total)} ₴")
-        lines.append(f"   Ежемесячно: *{fmt(monthly)} ₴* · осталось платежей: {pl}")
-        lines.append("")
+def delete_recurring_debt_from_sheet(rid) -> bool:
+    def _do():
+        sh = _recurring_debts_sheet()
+        status_col = _get_or_add_col(sh, "Статус")
+        for i, r in enumerate(sh.get_all_records(), start=2):
+            if str(r.get("ID")) == str(rid):
+                sh.update_cell(i, status_col, "удалён"); return
+        raise RuntimeError(f"регулярный долг {rid} не найден в таблице")
+    try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"delete_recurring_debt: {e}"); return False
+
+def mark_recurring_debt_fired(rid, date_str) -> bool:
+    def _do():
+        sh = _recurring_debts_sheet()
+        col = _get_or_add_col(sh, "Последнее начисление")
+        for i, r in enumerate(sh.get_all_records(), start=2):
+            if str(r.get("ID")) == str(rid):
+                sh.update_cell(i, col, date_str); return
+        raise RuntimeError(f"регулярный долг {rid} не найден в таблице")
+    try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"mark_recurring_debt_fired: {e}"); return False
+
+def build_recurring_debts_msg() -> str:
+    if not recurring_debts:
+        return "🔁 Регулярных долгов нет.\n\nДобавь: «Саня должен скидывать 2000 каждый месяц 5го»"
+    lines = ["🔁 *Регулярные долги (мне должны каждый месяц):*\n"]
+    for r in recurring_debts.values():
+        sym = CURRENCY_SYMBOLS.get(r.get("currency","UAH"), "₴")
+        note = f" — _{r['note']}_" if r.get("note") else ""
+        lines.append(f"👤 *{r['name']}* — {fmt(r['amount'])} {sym} каждое *{r['day']}-е* число{note}")
     return "\n".join(lines)
 
-# ── РЕГУЛЯРНЫЕ ПЛАТЕЖИ ────────────────────────────────────────────────────────
+async def fire_recurring_debts(context: ContextTypes.DEFAULT_TYPE):
+    """Ежедневно проверяем регулярные долги. Условие «день ≥ N и ещё не начислялось
+    в этом месяце» + перезапуск проверки при старте бота — чтобы пропуск дня
+    из-за выключенного бота не терял начисление совсем."""
+    if not CHAT_ID: return
+    now = datetime.now(KYIV_TZ)
+    this_month = now.strftime("%Y-%m")
+    date_str = now.strftime("%d.%m.%Y")
+    fired = []
+    for rid, r in recurring_debts.items():
+        already = r.get("last_fired","").startswith(this_month)
+        if now.day >= r["day"] and not already:
+            name = r["name"]
+            cur = r.get("currency","UAH")
+            existing = next((k for k, d in debts.items() if name.lower() in d["name"].lower()), None)
+            if existing:
+                ex_ams = debts[existing].get("amounts", [])
+                found = next((a for a in ex_ams if a.get("currency","UAH") == cur), None)
+                if found: found["amount"] = float(found["amount"]) + r["amount"]
+                else: ex_ams.append({"amount": r["amount"], "currency": cur})
+                debts[existing]["amounts"] = ex_ams
+                ok = update_debt_amounts(existing, ex_ams)
+            else:
+                debt_counter[0] += 1
+                did = str(debt_counter[0])
+                note = f"регулярный долг{': ' + r['note'] if r.get('note') else ''}"
+                debts[did] = {"name": name, "amounts": [{"amount": r["amount"], "currency": cur}],
+                              "date": date_str, "note": note, "interest": 0.0}
+                ok = save_debt(did, name, debts[did]["amounts"], date_str, note)
+            r["last_fired"] = now.strftime("%Y-%m-%d")
+            mark_recurring_debt_fired(rid, r["last_fired"])
+            fired.append((r, ok))
+    if fired:
+        lines = ["🔁 *Регулярные долги начислены:*\n"]
+        for r, ok in fired:
+            sym = CURRENCY_SYMBOLS.get(r.get("currency","UAH"), "₴")
+            warn = "" if ok else " ⚠️ _не записалось в таблицу, проверь вручную_"
+            lines.append(f"👤 *{r['name']}* — +{fmt(r['amount'])} {sym}{warn}")
+        await context.bot.send_message(chat_id=CHAT_ID, text="\n".join(lines), parse_mode="Markdown")
+
+# ── РЕГУЛЯРНЫЕ ПЛАТЕЖИ (напоминание за день до срока) ────────────────────────
 recurring: dict = {}
+_recurring_counter = [0]
 
 def _recurring_sheet():
-    sh = _get_worksheet("Регулярные")
+    sh = _get_worksheet("Регулярные платежи")
     if not sh.get_all_values():
-        sh.insert_row(["ID","Название","Сумма","День","Категория","Emoji","Статус"], 1)
+        sh.insert_row(["ID","Название","Сумма","День","Примечание","Статус","Последнее напоминание"], 1)
     return sh
-
-_recurring_counter = [0]  # объявляем ДО load_recurring
 
 def load_recurring():
     try:
         rows = _recurring_sheet().get_all_records()
         logger.info(f"load_recurring: найдено {len(rows)} записей")
-        for r in rows:
+    except Exception as e:
+        logger.error(f"load_recurring: не удалось прочитать таблицу: {e}"); return
+    for r in rows:
+        try:
             status = str(r.get("Статус","")).strip().lower()
             if status not in ("активен", "активна", "active"): continue
             rid = str(r["ID"])
+            day = _safe_int(r.get("День", 1))
+            if not 1 <= day <= 31: day = 1
             recurring[rid] = {
                 "name": r["Название"],
-                "amount": float(r.get("Сумма", 0)),
-                "day": int(r.get("День", 1)),
-                "category": r.get("Категория", "Регулярный платёж") or "Регулярный платёж",
-                "emoji": r.get("Emoji", "🔄"),
+                "amount": _safe_float(r.get("Сумма", 0)),
+                "day": day,
+                "note": r.get("Примечание","") or "",
+                "last_fired": str(r.get("Последнее напоминание","") or ""),
             }
             try: _recurring_counter[0] = max(_recurring_counter[0], int(r["ID"]))
             except: pass
-        logger.info(f"load_recurring: загружено {len(recurring)} платежей")
-    except Exception as e:
-        logger.error(f"load_recurring: {e}")
+        except Exception as e:
+            logger.error(f"load_recurring: пропускаю кривую строку {r}: {e}")
+    logger.info(f"load_recurring: загружено {len(recurring)} регулярных платежей")
 
-def save_recurring_to_sheet(rid, name, amount, day, category, emoji):
-    try: _recurring_sheet().append_row([rid, name, amount, day, category, emoji, "активен"])
-    except Exception as e: logger.error(f"save_recurring: {e}")
-
-def delete_recurring_from_sheet(rid):
+def save_recurring_to_sheet(rid, name, amount, day, note="") -> bool:
+    def _do(): _recurring_sheet().append_row([rid, name, amount, day, note, "активен", ""])
     try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"save_recurring: {e}"); return False
+
+def delete_recurring_from_sheet(rid) -> bool:
+    def _do():
         sh = _recurring_sheet()
         for i, r in enumerate(sh.get_all_records(), start=2):
             if str(r.get("ID")) == str(rid):
-                sh.update_cell(i, 7, "удалён"); return
-    except Exception as e: logger.error(f"delete_recurring: {e}")
+                sh.update_cell(i, 6, "удалён"); return
+        raise RuntimeError(f"регулярный платёж {rid} не найден в таблице")
+    try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"delete_recurring: {e}"); return False
+
+def mark_recurring_fired(rid, date_str) -> bool:
+    def _do():
+        sh = _recurring_sheet()
+        col = _get_or_add_col(sh, "Последнее напоминание")
+        for i, r in enumerate(sh.get_all_records(), start=2):
+            if str(r.get("ID")) == str(rid):
+                sh.update_cell(i, col, date_str); return
+        raise RuntimeError(f"регулярный платёж {rid} не найден в таблице")
+    try:
+        _gs_retry(_do); return True
+    except Exception as e:
+        logger.error(f"mark_recurring_fired: {e}"); return False
 
 def build_recurring_msg() -> str:
     if not recurring:
-        return "🔄 Регулярных платежей нет.\n\nДобавь: «Учёба каждый месяц 24го 3000»"
-    lines = ["🔄 *Регулярные платежи:*\n"]
+        return "🔄 Регулярных платежей нет.\n\nДобавь: «Учёба каждый месяц 24го 3000» — напомню за день до срока"
+    lines = ["🔄 *Регулярные платежи (напомню за день):*\n"]
     for r in recurring.values():
-        lines.append(f"{r['emoji']} *{r['name']}* — {fmt(r['amount'])} ₴ каждое *{r['day']}-е* число")
+        note = f" — _{r['note']}_" if r.get("note") else ""
+        lines.append(f"💳 *{r['name']}* — {fmt(r['amount'])} ₴ каждое *{r['day']}-е* число{note}")
     return "\n".join(lines)
 
-async def fire_recurring_payments(context: ContextTypes.DEFAULT_TYPE):
-    """Проверяем регулярные платежи — запускается ежедневно."""
+async def remind_recurring_payments(context: ContextTypes.DEFAULT_TYPE):
+    """Ежедневно проверяем регулярные платежи и напоминаем ЗА ДЕНЬ до срока.
+    Если бот был выключен именно в день напоминания — при первом же запуске
+    в этом месяце всё равно напомнит (лучше поздно, чем никогда)."""
     if not CHAT_ID: return
     now = datetime.now(KYIV_TZ)
-    today = now.day
+    tomorrow = now + timedelta(days=1)
+    this_month = now.strftime("%Y-%m")
     fired = []
     for rid, r in recurring.items():
-        if r["day"] == today:
-            date_str = now.strftime("%d.%m.%Y %H:%M")
-            save_expense(date_str, r["amount"], r["category"], r["name"], f"авто: {r['name']}")
-            fired.append(r)
+        already = r.get("last_fired","").startswith(this_month)
+        if already:
+            continue
+        if tomorrow.day == r["day"]:
+            fired.append((r, "завтра"))
+        elif now.day >= r["day"]:
+            fired.append((r, "сегодня/просрочено"))
+        else:
+            continue
+        r["last_fired"] = now.strftime("%Y-%m-%d")
+        mark_recurring_fired(rid, r["last_fired"])
     if fired:
-        lines = ["🔄 *Автоплатежи сегодня:*\n"]
-        for r in fired:
-            lines.append(f"{r['emoji']} *{r['name']}* — {fmt(r['amount'])} ₴")
+        lines = ["🔔 *Напоминание о регулярных платежах:*\n"]
+        for r, when in fired:
+            note = f" — _{r['note']}_" if r.get("note") else ""
+            lines.append(f"💳 *{r['name']}* — {fmt(r['amount'])} ₴, оплата *{when}* ({r['day']}-е число){note}")
         await context.bot.send_message(chat_id=CHAT_ID, text="\n".join(lines), parse_mode="Markdown")
+
+# ── ПОДСТРАХОВКА ОТ ОБРЫВОВ СЕТИ ──────────────────────────────────────────────
+async def resync_to_sheets(context: ContextTypes.DEFAULT_TYPE):
+    """Раз в 20 минут сверяем, что всё активное в памяти реально есть в таблице,
+    и дозаписываем то, что могло не сохраниться из-за оборвавшейся сети."""
+    try:
+        sheet_ids = {str(r.get("ID")) for r in _debts_sheet().get_all_records()}
+        for did, d in list(debts.items()):
+            if did not in sheet_ids:
+                logger.warning(f"resync: долг {did} ({d['name']}) отсутствует в таблице — дозаписываю")
+                save_debt(did, d["name"], d["amounts"], d["date"], d.get("note",""), d.get("interest",0))
+    except Exception as e:
+        logger.error(f"resync(долги): {e}")
+    try:
+        sheet_ids = {str(r.get("ID")) for r in _recurring_sheet().get_all_records()}
+        for rid, r in list(recurring.items()):
+            if rid not in sheet_ids:
+                logger.warning(f"resync: регулярный платёж {rid} ({r['name']}) отсутствует в таблице — дозаписываю")
+                save_recurring_to_sheet(rid, r["name"], r["amount"], r["day"], r.get("note",""))
+    except Exception as e:
+        logger.error(f"resync(регулярные платежи): {e}")
+    try:
+        sheet_ids = {str(r.get("ID")) for r in _recurring_debts_sheet().get_all_records()}
+        for rid, r in list(recurring_debts.items()):
+            if rid not in sheet_ids:
+                logger.warning(f"resync: регулярный долг {rid} ({r['name']}) отсутствует в таблице — дозаписываю")
+                save_recurring_debt_to_sheet(rid, r["name"], r["amount"], r["day"], r.get("currency","UAH"), r.get("note",""))
+    except Exception as e:
+        logger.error(f"resync(регулярные долги): {e}")
 
 # ── GROQ / LLM ───────────────────────────────────────────────────────────────
 def transcribe(path: str) -> str:
@@ -1036,15 +794,23 @@ def transcribe(path: str) -> str:
         return groq_client.audio.transcriptions.create(
             model="whisper-large-v3", file=f, language="ru").text
 
-def _llm(messages: list, max_tokens=600, temperature=0.0) -> str:
-    r = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",   # было llama-3.3-70b-versatile
-        messages=messages, max_tokens=max_tokens, temperature=temperature,
-    )
-    return r.choices[0].message.content.strip()
-
-def groq_chat(messages: list, max_tokens=800) -> str:
-    return _llm(messages, max_tokens=max_tokens, temperature=0.7)
+def _llm(messages: list, max_tokens=500, temperature=0.0, reasoning_effort=None) -> str:
+    """gpt-oss — reasoning-модель: она тратит часть max_tokens на внутренние
+    рассуждения ДО того, как написать финальный ответ. При небольшом max_tokens
+    и чуть более неоднозначной фразе рассуждения иногда съедают весь лимит,
+    и модель возвращает ПУСТОЙ content → JSON парсинг падает, а бот отвечает
+    «не понял», хотя фраза была нормальной (напр. «Меньшов отдал 450»).
+    reasoning_effort="low" срезает лишние раздумья для простых команд бота."""
+    kwargs = dict(model="openai/gpt-oss-120b", messages=messages,
+                  max_tokens=max_tokens, temperature=temperature)
+    if reasoning_effort:
+        kwargs["reasoning_effort"] = reasoning_effort
+    try:
+        r = groq_client.chat.completions.create(**kwargs)
+    except TypeError:
+        kwargs.pop("reasoning_effort", None)
+        r = groq_client.chat.completions.create(**kwargs)
+    return (r.choices[0].message.content or "").strip()
 
 def _extract_json(raw: str, bracket="[") -> str:
     close = "]" if bracket == "[" else "}"
@@ -1059,419 +825,28 @@ def _extract_json(raw: str, bracket="[") -> str:
             if depth == 0: return raw[s:i+1]
     return raw[s:]
 
-# ── ПАРСЕР ТРАТ ──────────────────────────────────────────────────────────────
-PARSE_SYSTEM = """Ты — парсер финансовых записей. Извлеки ВСЕ траты из сообщения.
-
-КАТЕГОРИИ (используй одну из них ИЛИ придумай новую):
-- "Еда / продукты" — еда, напитки, рестораны, кафе, доставка, магазины, пиво, алкоголь
-- "Транспорт" — бензин, заправки, такси, парковка, мойка, СТО, метро, автобус
-- "Развлечения" — игры, кино, стриминг, подписки, боулинг, концерты, бары
-- "Здоровье / аптека" — лекарства, аптека, врачи, массаж, парикмахер, маникюр, спортзал
-- "Никотин" — сигареты, снюс, вейп, кальян, ZYN, VELO
-- Если не подходит ни одна — придумай КОНКРЕТНУЮ категорию 1-2 слова (например: "Одежда", "Подарки", "Ремонт", "Техника", "Питомец", "Коммунальные", "Музыка", "Спорт")
-- ЗАПРЕЩЕНО использовать "Другое" — всегда придумывай конкретную категорию!
-
-ПРАВИЛА:
-1. Ищи ВСЕ суммы — "потратил", "заплатил", "купил", "вышло"
-2. "к"/"тыс" = тысячи: "3к"=3000, "1.5к"=1500
-3. Несколько трат через запятую/и — отдельный объект для каждой
-4. "закинул на карту 500", "пополнение счета", "перевод" — НЕ трата, пропусти
-5. "дал/дав Имени сумма" — НЕ трата (это долг), пропусти
-6. emoji — подходящий эмодзи для описания
-
-ТОЛЬКО JSON массив:
-[{"amount":<число>,"category":"<категория>","description":"<2-4 слова>","emoji":"<эмодзи>"}]"""
-
-PARSE_EXAMPLES = [
-    {"role":"user","content":"снюс 800"},
-    {"role":"assistant","content":'[{"amount":800,"category":"Никотин","description":"снюс","emoji":"🚬"}]'},
-    {"role":"user","content":"зашёл в атб, взял еды, вышло 340"},
-    {"role":"assistant","content":'[{"amount":340,"category":"Еда / продукты","description":"ATБ продукты","emoji":"🛒"}]'},
-    {"role":"user","content":"мойка 350, залил бензин 1200"},
-    {"role":"assistant","content":'[{"amount":350,"category":"Транспорт","description":"мойка машины","emoji":"🚿"},{"amount":1200,"category":"Транспорт","description":"бензин","emoji":"⛽"}]'},
-    {"role":"user","content":"дал Саше 500"},
-    {"role":"assistant","content":'[]'},
-    {"role":"user","content":"пополнение счета 10"},
-    {"role":"assistant","content":'[]'},
-    {"role":"user","content":"сколько я потратил?"},
-    {"role":"assistant","content":'[]'},
-]
-
-def parse_expenses(text: str) -> list:
-    system = PARSE_SYSTEM
-    if _user_categories:
-        system += f"\n\nДОПОЛНИТЕЛЬНЫЕ КАТЕГОРИИ: {', '.join(_user_categories)}"
-    messages = [{"role":"system","content":system}]
-    messages.extend(PARSE_EXAMPLES)
-    messages.append({"role":"user","content":text})
+async def ai_answer(user_message: str) -> str:
+    """Лёгкий ответ на вопросы про долги/регулярные платежи — без общей бухгалтерии."""
+    debts_info = ", ".join(f"{d['name']}: {format_amounts(d['amounts']).replace('*','')}" for d in debts.values()) or "нет"
+    recdebts_info = ", ".join(f"{r['name']}: {fmt(r['amount'])}{CURRENCY_SYMBOLS.get(r.get('currency','UAH'),'₴')}/мес ({r['day']}-го)" for r in recurring_debts.values()) or "нет"
+    recurring_info = ", ".join(f"{r['name']}: {fmt(r['amount'])}₴/мес ({r['day']}-го)" for r in recurring.values()) or "нет"
+    system = (
+        "Ты — короткий помощник по личным долгам и регулярным платежам. "
+        "Отвечай кратко, без вступлений, на языке вопроса (рус/укр).\n"
+        f"ДОЛГИ (мне должны): {debts_info}\n"
+        f"РЕГУЛЯРНЫЕ ДОЛГИ (мне должны каждый месяц): {recdebts_info}\n"
+        f"РЕГУЛЯРНЫЕ ПЛАТЕЖИ (я плачу каждый месяц): {recurring_info}\n"
+        "Если вопрос не про долги, регулярные платежи или курс валют — вежливо скажи, "
+        "что умеешь помогать только с этим."
+    )
     try:
-        raw = _llm(messages, max_tokens=500, temperature=0.0)
-        raw = _extract_json(raw, "[")
-        result = json.loads(raw)
-        if isinstance(result, dict): result = [result]
-        validated = []
-        for item in result:
-            try:
-                amt = float(str(item.get("amount","0")).replace(",","."))
-                if amt <= 0: continue
-                item["amount"] = amt
-                item["category"] = fix_cat(item.get("category","Другое"))
-                validated.append(item)
-            except: continue
-        return validated
+        return _llm([{"role":"system","content":system},{"role":"user","content":user_message}],
+                    max_tokens=400, temperature=0.3)
     except Exception as e:
-        logger.error(f"parse_expenses error: {e}")
-        return []
+        logger.error(f"ai_answer: {e}")
+        return "❌ Не удалось ответить, попробуй ещё раз."
 
-# ── ФИНАНСОВЫЙ КОНТЕКСТ ───────────────────────────────────────────────────────
-def get_financial_context(chat_id) -> str:
-    now = datetime.now(KYIV_TZ)
-    all_recs = get_all_records()
-    period_recs = get_period_records(chat_id)
-    month_recs = get_current_month_records()
-    recs = period_recs if period_recs else month_recs
-    s = analyze_records(recs)
-    bs = get_budget_status(chat_id)
-    sal = get_salary_info(chat_id)
-    yesterday_recs = get_yesterday_records()
-    yesterday_spent = sum_records(yesterday_recs)
-    period_start = get_period_start(chat_id)
-    parts = [f"Сегодня: {now.strftime('%d.%m.%Y')}"]
-    parts.append(f"Вчера ({(now-timedelta(days=1)).strftime('%d.%m')}): {fmt(yesterday_spent)} ₴")
-    if s:
-        parts.append(f"Траты за период (с {period_start.strftime('%d.%m')}): {fmt(s['total'])} ₴")
-        cats = "; ".join(f"{c}: {fmt(a)}₴" for c,a in sorted(s["by_category"].items(), key=lambda x:-x[1])[:5])
-        parts.append(f"По категориям текущий период: {cats}")
-    # Последние 30 записей с описаниями (для поиска по конкретным тратам)
-    if all_recs:
-        sk = get_sum_key(all_recs)
-        recent = all_recs[-50:]
-        recent_lines = []
-        for r in recent:
-            desc = r.get("Описание","")
-            cat = r.get("Категория","")
-            amt = r.get(sk,"")
-            date = r.get("Дата","")[:10]
-            if desc or cat:
-                recent_lines.append(f"{date}: {desc or cat} — {amt}₴ [{cat}]")
-        if recent_lines:
-            parts.append(f"\nПоследние записи (для поиска):\n" + "\n".join(recent_lines[-30:]))
-    # История по месяцам
-    for ago in range(1, 4):
-        t = now.replace(day=1)
-        for _ in range(ago):
-            t = (t - timedelta(days=1)).replace(day=1)
-        prev_recs = records_for_month(t.month, t.year, all_recs)
-        if prev_recs:
-            ps = analyze_records(prev_recs)
-            if ps:
-                cats_p = "; ".join(f"{c}: {fmt(a)}₴" for c,a in sorted(ps["by_category"].items(), key=lambda x:-x[1])[:4])
-                parts.append(f"{month_name(t.month)} {t.year}: {fmt(ps['total'])} ₴ | {cats_p}")
-    if bs:
-        parts.append(f"Бюджет: {fmt(bs['budget'])}₴, использовано {bs['percent']}%, осталось {fmt(bs['left'])}₴")
-    if sal:
-        parts.append(f"День зарплаты: {sal['day']}-е число, сумма: {sal.get('amount','?')}₴")
-    if debts:
-        dl = "; ".join(f"{d['name']}: {format_amounts(d['amounts']).replace('*','')}" for d in list(debts.values())[:5])
-        parts.append(f"Мне должны: {dl}")
-    if goals:
-        gl = "; ".join(f"{g['name']}: {fmt(g['saved'])}/{fmt(g['target'])}₴" for g in list(goals.values())[:3])
-        parts.append(f"Цели: {gl}")
-    if all_recs:
-        parts.append(f"Всего записей в таблице: {len(all_recs)}")
-    return "\n".join(parts)
-
-# ── ИИ ЧАТ ───────────────────────────────────────────────────────────────────
-_ai_chat_history: dict = {}
-
-async def ai_chat_response(chat_id, user_message: str) -> str:
-    if chat_id not in _ai_chat_history: _ai_chat_history[chat_id] = []
-    history = _ai_chat_history[chat_id]
-    fin_ctx = get_financial_context(chat_id)
-    system = f"""Ты личный финансовый ИИ-ассистент в Telegram. Отвечай КРАСИВО и СТРУКТУРИРОВАНО.
-
-ПРАВИЛА ФОРМАТИРОВАНИЯ (ОБЯЗАТЕЛЬНО):
-- Используй *жирный* для цифр и ключевых слов
-- Каждый факт/блок — с новой строки
-- Эмодзи в начале каждой смысловой строки
-- Максимум 5-7 строк — кратко и по делу
-- НЕ пиши сплошным текстом — только структура
-- Числа с пробелами: *11 855 $*, *300 ₴*
-- При перечислении — каждый элемент на отдельной строке
-
-ПРАВИЛА ПОИСКА ПО ЗАПИСЯМ:
-- В разделе "Последние записи" ищи по описанию, категории и дате
-- "билеты", "поезд", "поїзд" — ищи в описаниях записей (не только в категории!)
-- Если нашёл — выдай: дату, описание, сумму, категорию
-- Если не нашёл за текущий период — проверь прошлые месяцы
-- "когда оплатил X" — ищи X в описаниях всех записей
-- "сколько потрачено на X" — суммируй все записи где X встречается в описании или категории
-
-ФОРМАТЫ ОТВЕТОВ:
-
-Поиск конкретной траты:
-🔍 *[название]*
-📅 [дата]: *[сумма] ₴* — [описание]
-📂 Категория: [категория]
-
-Сумма по категории/описанию:
-💰 *[X] всего:* N ₴
-├ [дата]: описание — сумма
-├ [дата]: описание — сумма
-└ [дата]: описание — сумма
-
-Долги:
-👤 *Имя* — *сумма* (N дн.)
-💰 Итого: *X $* + *Y ₴*
-
-ДАННЫЕ ПОЛЬЗОВАТЕЛЯ:
-{fin_ctx}"""
-    messages = [{"role":"system","content":system}]
-    messages.extend(history[-10:])
-    messages.append({"role":"user","content":user_message})
-    try:
-        response = groq_chat(messages, max_tokens=700)
-        history.append({"role":"user","content":user_message})
-        history.append({"role":"assistant","content":response})
-        if len(history) > 20: _ai_chat_history[chat_id] = history[-20:]
-        return response
-    except Exception as e:
-        logger.error(f"ai_chat: {e}")
-        return "🤔 Не могу ответить сейчас. Попробуй чуть позже!"
-
-# ── АНАЛИТИКА / ОТЧЁТЫ ───────────────────────────────────────────────────────
-def build_advice_fallback(records: list) -> str:
-    if not records: return ""
-    s = analyze_records(records)
-    if not s: return ""
-    total = s["total"]; bc = s["by_category"]; tips = []
-    food = bc.get("Еда / продукты", 0)
-    if food > total * 0.35:
-        tips.append(f"🍔 На еду {int(food/total*100)}%. −25% = *+{fmt(food*0.25)} ₴/мес*")
-    nic = bc.get("Никотин", 0)
-    if nic > 500:
-        tips.append(f"🚬 Никотин: *{fmt(nic)} ₴/мес* = *{fmt(nic*12)} ₴/год*")
-    if not tips: return "💡 Трать осознанно!"
-    return "💡 *Советы:*\n" + "\n".join(f"{i}. {t}" for i,t in enumerate(tips,1))
-
-def build_weekly_report() -> str:
-    recs = get_week_records()
-    if not recs: return "📭 За прошлую неделю трат нет."
-    s = analyze_records(recs)
-    lines = ["📅 *Отчёт за неделю*\n",
-             f"💰 Потрачено: *{fmt(s['total'])} ₴* ({s['count']} записей)\n",
-             "*По категориям:*"] + _cat_lines(s)
-    if s["by_day"]:
-        td = max(s["by_day"], key=s["by_day"].get)
-        lines.append(f"\n📈 Самый дорогой день: *{td}* — {fmt(s['by_day'][td])} ₴")
-    lines += _leak_lines(s)
-    return "\n".join(lines)
-
-def build_monthly_report() -> str:
-    recs = get_current_month_records()
-    if not recs: return "📭 В этом месяце трат нет."
-    s = analyze_records(recs)
-    now = datetime.now(KYIV_TZ)
-    avg = s["total"] / now.day if now.day else 0
-    lines = [f"📆 *Отчёт за {month_name(now.month)} {now.year}*\n",
-             f"💰 Потрачено: *{fmt(s['total'])} ₴* за {now.day} дней",
-             f"📊 В среднем: *{fmt(avg)} ₴/день*",
-             f"📈 Прогноз: *~{fmt(avg*30)} ₴*\n",
-             "*Топ категории:*"] + _cat_lines(s, 5) + _leak_lines(s)
-    return "\n".join(lines)
-
-def build_comparison() -> str:
-    all_recs = get_all_records()
-    months: dict = {}
-    for r in all_recs:
-        try:
-            d = datetime.strptime(r.get("Дата","")[:10], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)
-            months.setdefault((d.year, d.month), []).append(r)
-        except: pass
-    if len(months) < 2: return "📭 Нужно минимум 2 месяца данных."
-    lines = ["📊 *Сравнение месяцев*\n"]
-    prev_total = None
-    for ym in sorted(months, reverse=True)[:3]:
-        s = analyze_records(months[ym])
-        name = f"{month_name(ym[1])} {ym[0]}"
-        if prev_total:
-            diff = int((s["total"] - prev_total) / prev_total * 100)
-            arrow = "📈" if diff > 0 else "📉"
-            lines.append(f"*{name}*: {fmt(s['total'])} ₴ {arrow} {'+' if diff>0 else ''}{diff}%")
-        else:
-            lines.append(f"*{name}*: {fmt(s['total'])} ₴")
-        if s["by_category"]:
-            tc = max(s["by_category"], key=s["by_category"].get)
-            lines.append(f"  └ Топ: {get_category_emoji(tc)} {tc} — {fmt(s['by_category'][tc])} ₴")
-        prev_total = s["total"]
-    return "\n".join(lines)
-
-async def build_past_self_ai(chat_id) -> str:
-    all_recs = get_all_records()
-    now = datetime.now(KYIV_TZ)
-    def ms(ago):
-        t = now.replace(day=1)
-        for _ in range(ago): t = (t - timedelta(days=1)).replace(day=1)
-        return analyze_records(records_for_month(t.month, t.year, all_recs)), t
-    cur = analyze_records(get_current_month_records())
-    if not cur: return "📭 Недостаточно данных — запиши хотя бы несколько трат."
-    data_lines = [f"Текущий месяц ({month_name(now.month)}): {fmt(cur['total'])} ₴"]
-    cats_cur = ", ".join(f"{c}: {fmt(a)}₴" for c,a in sorted(cur["by_category"].items(), key=lambda x:-x[1])[:5])
-    data_lines.append(f"Категории: {cats_cur}")
-    history_parts = []
-    for ago, label in [(1,"1 месяц назад"),(2,"2 месяца назад"),(3,"3 месяца назад")]:
-        s, t = ms(ago)
-        if not s: continue
-        diff = int((cur["total"] - s["total"]) / s["total"] * 100) if s["total"] else 0
-        history_parts.append(f"{month_name(t.month)}: {fmt(s['total'])} ₴ ({'+' if diff>0 else ''}{diff}% vs сейчас)")
-        cats_h = ", ".join(f"{c}: {fmt(a)}₴" for c,a in sorted(s["by_category"].items(), key=lambda x:-x[1])[:3])
-        history_parts.append(f"  категории: {cats_h}")
-    if not history_parts: return "📭 Нужно минимум 2 месяца данных для сравнения."
-    data_lines += ["", "История:"] + history_parts
-    prompt = f"""Ты финансовый аналитик. Проанализируй динамику трат.
-
-ДАННЫЕ:
-{chr(10).join(data_lines)}
-
-ФОРМАТ ОТВЕТА — строго такой (Markdown, Telegram):
-
-🪞 *Сравнение с прошлым «я»*
-
-📅 *[Текущий месяц]* — [сумма] ₴
-├ [Emoji категория 1]: [сумма] ₴ ([%])
-├ [Emoji категория 2]: [сумма] ₴ ([%])
-└ [Emoji категория 3]: [сумма] ₴ ([%])
-
-📅 *[Прошлый месяц]* — [сумма] ₴  [📈/📉 +/-X%]
-├ [Emoji категория 1]: [сумма] ₴
-└ [Emoji категория 2]: [сумма] ₴
-
-💡 *Вывод:* [1 конкретный практичный совет с цифрой]
-
-ПРАВИЛА:
-- Только цифры из данных, никаких выдумок
-- Эмодзи категорий: 🍔еда 🚗транспорт 🎮развлечения 💊здоровье 🚬никотин 👕одежда 🏠коммун 💪спорт 📚учёба
-- % считай от суммы месяца
-- Совет — конкретный (не «трать меньше», а «сократи транспорт с X до Y — сэкономишь Z ₴/мес»)
-- Без вводных слов, без «конечно», без лишнего текста"""
-    messages = [{"role":"system","content":"Отвечай только на русском. Используй Markdown (жирный через *). Строго следуй формату."},
-                {"role":"user","content":prompt}]
-    try:
-        return groq_chat(messages, max_tokens=500)
-    except:
-        # Fallback — красивые карточки без LLM
-        lines = ["🪞 *Сравнение с прошлым «я»*\n"]
-        cur_cats = sorted(cur["by_category"].items(), key=lambda x:-x[1])[:3]
-        lines.append(f"📅 *{month_name(now.month)}* — *{fmt(cur['total'])} ₴*")
-        for i, (cat, amt) in enumerate(cur_cats):
-            pct = int(amt / cur['total'] * 100) if cur['total'] else 0
-            prefix = "└" if i == len(cur_cats)-1 else "├"
-            lines.append(f"{prefix} {get_category_emoji(cat)} {cat}: *{fmt(amt)} ₴* ({pct}%)")
-        lines.append("")
-        for ago, label in [(1,"1 мес"),(2,"2 мес"),(3,"3 мес")]:
-            s, t = ms(ago)
-            if not s: continue
-            diff = int((cur["total"] - s["total"]) / s["total"] * 100) if s["total"] else 0
-            sign = "+" if diff > 0 else ""
-            arrow = "📈" if diff > 0 else "📉"
-            lines.append(f"📅 *{month_name(t.month)}* — *{fmt(s['total'])} ₴*  {arrow} {sign}{diff}%")
-            h_cats = sorted(s["by_category"].items(), key=lambda x:-x[1])[:2]
-            for i, (cat, amt) in enumerate(h_cats):
-                prefix = "└" if i == len(h_cats)-1 else "├"
-                lines.append(f"{prefix} {get_category_emoji(cat)} {cat}: *{fmt(amt)} ₴*")
-            lines.append("")
-        return "\n".join(lines)
-
-async def build_habits_ai() -> str:
-    all_recs = get_all_records()
-    months: dict = {}
-    for r in all_recs:
-        try:
-            d = datetime.strptime(r.get("Дата","")[:10], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)
-            months.setdefault((d.year, d.month), []).append(r)
-        except: pass
-    if not months: return "📭 Недостаточно данных."
-    n = max(len(months), 1)
-    desc_data: dict = defaultdict(lambda: {"total":0.0,"count":0,"months":set()})
-    for ym, recs in months.items():
-        sk = get_sum_key(recs)
-        for r in recs:
-            desc = r.get("Описание","").lower().strip()
-            amt = float(r[sk]) if r.get(sk) else 0
-            if desc and amt:
-                desc_data[desc]["total"] += amt
-                desc_data[desc]["count"] += 1
-                desc_data[desc]["months"].add(ym)
-    habits = {k:v for k,v in desc_data.items() if len(v["months"])>=2 and v["total"]/n>=200}
-    if not habits: return "📭 Пока мало данных. Записывай траты несколько недель — и я найду паттерны!"
-    habits_text = [f"- {desc}: {fmt(d['total']/n)}₴/мес, {fmt(d['total']/n*12)}₴/год ({d['count']} раз)"
-                   for desc, d in sorted(habits.items(), key=lambda x:-x[1]["total"])[:8]]
-    prompt = f"""Ты финансовый аналитик. Проанализируй регулярные траты.
-
-ПРИВЫЧКИ:
-{chr(10).join(habits_text)}
-
-Напиши анализ:
-- Заголовок 💸 *Стоимость привычек*
-- Для каждой: сумма/мес и /год
-- Выдели 1-2 где можно сэкономить
-- Тон: без осуждения, с юмором, с эмодзи"""
-    messages = [{"role":"system","content":"Отвечай только на русском. Markdown через *. Кратко."},
-                {"role":"user","content":prompt}]
-    try:
-        return groq_chat(messages, max_tokens=500)
-    except:
-        lines = ["💸 *Стоимость привычек*\n"]
-        for desc, d in sorted(habits.items(), key=lambda x:-x[1]["total"])[:6]:
-            monthly = d["total"] / n
-            lines += [f"*{desc.capitalize()}*", f"  📅 {fmt(monthly)} ₴/мес · 📆 {fmt(monthly*12)} ₴/год", ""]
-        return "\n".join(lines)
-
-async def build_advice_ai(chat_id) -> str:
-    recs = get_current_month_records()
-    if not recs or len(recs) < 3: return "📭 Маловато данных — запиши хотя бы 5-10 трат."
-    s = analyze_records(recs)
-    now = datetime.now(KYIV_TZ)
-    avg = s["total"] / now.day if now.day else 0
-    bs = get_budget_status(chat_id)
-    sal = get_salary_info(chat_id)
-    cats = ", ".join(f"{c}: {fmt(a)}₴ ({int(a/s['total']*100)}%)"
-                     for c,a in sorted(s["by_category"].items(), key=lambda x:-x[1]))
-    budget_info = f"Бюджет: {fmt(bs['budget'])}₴, использовано {bs['percent']}%, осталось {fmt(bs['left'])}₴" if bs else "бюджет не установлен"
-    salary_info = f"Зарплата: {sal.get('amount','?')}₴, {sal['day']}-е число" if sal else "зарплата не указана"
-    leaks = ", ".join(f"{k} ({v['count']}×={fmt(v['total'])}₴)" for k,v in list(s.get("leaks",{}).items())[:3])
-    goals_info = ", ".join(f"{g['name']}: {fmt(g['saved'])}/{fmt(g['target'])}₴" for g in goals.values()) or "нет"
-    prompt = f"""Ты личный финансовый советник. Дай конкретные советы.
-
-ДАННЫЕ за {month_name(now.month)}:
-- Потрачено: {fmt(s['total'])}₴ за {now.day} дней, среднее {fmt(avg)}₴/день
-- Прогноз: {fmt(avg*30)}₴
-- Категории: {cats}
-- {budget_info}
-- {salary_info}
-- Частые траты: {leaks or 'нет'}
-- Цели: {goals_info}
-
-ФОРМАТ ОТВЕТА (строго):
-💡 *Персональные советы*
-
-1️⃣ *[Конкретное действие]* — [цифра экономии/выгоды]
-2️⃣ *[Конкретное действие]* — [цифра экономии/выгоды]
-3️⃣ *[Конкретное действие]* — [цифра экономии/выгоды]
-
-📊 *Прогноз месяца:* ~{fmt(avg*30)} ₴
-
-ПРАВИЛА:
-- Каждый совет — одна строка с конкретной цифрой
-- Без вводных слов ("конечно", "давай", "итак")
-- Числа форматируй с пробелами: 12 000 ₴ (не 12000)"""
-    messages = [{"role":"system","content":"Отвечай только на русском. Markdown через *. Конкретные цифры важны."},
-                {"role":"user","content":prompt}]
-    try:
-        return groq_chat(messages, max_tokens=500)
-    except:
-        return build_advice_fallback(recs)
-
+# ── НАПОМИНАНИЯ О ДОЛГАХ ──────────────────────────────────────────────────────
 async def send_debt_reminder(context: ContextTypes.DEFAULT_TYPE):
     data = context.job.data or {}
     did = data.get("debt_id")
@@ -1485,7 +860,6 @@ async def send_debt_reminder(context: ContextTypes.DEFAULT_TYPE):
     try:
         days_ago = (now - datetime.strptime(d["date"], "%d.%m.%Y").replace(tzinfo=KYIV_TZ)).days
     except: pass
-    # Считаем текущую сумму с процентами
     interest_line = ""
     if interest and days_ago > 0:
         total_now = 0.0
@@ -1505,20 +879,12 @@ async def send_debt_reminder(context: ContextTypes.DEFAULT_TYPE):
               f"📅 Дата выдачи: {d['date']} ({days_ago} дн. назад)"
               f"{interest_line}"),
         parse_mode="Markdown", reply_markup=kb)
-    # Перепланируем следующее напоминание если есть расписание
     sched = get_setting(f"debt_schedule_{did}")
     if sched and context.job_queue:
         _schedule_debt_reminder(context.job_queue, did, cid, sched)
 
 def _parse_debt_schedule(text: str) -> dict | None:
-    """Парсит расписание напоминания о долге из текста.
-    'каждую среду' → {type:'weekday', weekday:2}
-    'каждый вторник' → {type:'weekday', weekday:1}
-    '1 и 24 числа' / 'первого и 24' → {type:'monthdays', days:[1,24]}
-    'каждые 2 недели' → {type:'interval', days:14}
-    """
     t = text.lower()
-    # Дни недели
     wd_map = {
         "понедельник":0,"пн":0,"monday":0,
         "вторник":1,"вт":1,"tuesday":1,
@@ -1526,13 +892,12 @@ def _parse_debt_schedule(text: str) -> dict | None:
         "четверг":3,"чт":3,"thursday":3,
         "пятницу":4,"пятница":4,"пт":4,"friday":4,
         "субботу":5,"суббота":5,"сб":5,"saturday":5,
-        "воскресенье":6,"воскресенье":6,"вс":6,"sunday":6,
+        "воскресенье":6,"вс":6,"sunday":6,
     }
     for word, wd in wd_map.items():
         if word in t:
             return {"type": "weekday", "weekday": wd}
-    # Конкретные числа месяца: "1 и 24", "первого и 24", "1го и 15го"
-    nums = re.findall(r"\b(\d{1,2})[-\s]?(?:го|е|е|ого)?\b", t)
+    nums = re.findall(r"\b(\d{1,2})[-\s]?(?:го|е|ого)?\b", t)
     if len(nums) >= 2:
         days = [int(n) for n in nums if 1 <= int(n) <= 31]
         if len(days) >= 2:
@@ -1544,20 +909,17 @@ def _parse_debt_schedule(text: str) -> dict | None:
     return None
 
 def _schedule_debt_reminder(job_queue, did: str, chat_id, sched_str: str):
-    """Планирует напоминание по сохранённому расписанию."""
     try:
         sched = json.loads(sched_str) if isinstance(sched_str, str) else sched_str
     except:
         return
-    # Отменяем старые задачи
     for job in job_queue.get_jobs_by_name(f"debt_{did}"):
         job.schedule_removal()
     now = datetime.now(KYIV_TZ)
     remind_time = dtime(9, 0, tzinfo=KYIV_TZ)
     stype = sched.get("type")
     if stype == "weekday":
-        wd = sched["weekday"]  # 0=пн ... 6=вс
-        # Telegram weekdays: 0=вс(Sunday), пн=1 ... сб=6
+        wd = sched["weekday"]
         tg_day = (wd + 1) % 7
         job_queue.run_daily(send_debt_reminder, time=remind_time,
             days=(tg_day,), data={"debt_id":did,"chat_id":chat_id},
@@ -1565,11 +927,9 @@ def _schedule_debt_reminder(job_queue, did: str, chat_id, sched_str: str):
     elif stype == "monthdays":
         days = sched.get("days", [])
         for day in days:
-            # Считаем когда следующее вхождение этого числа
             try:
                 next_dt = now.replace(day=day, hour=9, minute=0, second=0, microsecond=0)
                 if next_dt <= now:
-                    # Следующий месяц
                     nm = (now.replace(day=1) + timedelta(days=32)).replace(day=1)
                     next_dt = nm.replace(day=min(day, 28), hour=9, minute=0, second=0, microsecond=0)
                 job_queue.run_once(send_debt_reminder,
@@ -1580,13 +940,9 @@ def _schedule_debt_reminder(job_queue, did: str, chat_id, sched_str: str):
                 pass
     elif stype == "interval":
         interval_days = sched.get("days", 14)
-        job_queue.run_once(send_debt_reminder,
-            when=timedelta(days=interval_days),
-            data={"debt_id":did,"chat_id":chat_id},
-            name=f"debt_{did}")
+        _arm_debt_reminder(job_queue, did, chat_id, timedelta(days=interval_days))
 
 def _sched_label(sched_str: str) -> str:
-    """Возвращает читаемое описание расписания."""
     try:
         sched = json.loads(sched_str) if isinstance(sched_str, str) else sched_str
     except:
@@ -1604,302 +960,93 @@ def _sched_label(sched_str: str) -> str:
     return "каждые 2 недели"
 
 def restore_debt_reminders(job_queue):
-    """Восстанавливает все напоминания о долгах после рестарта."""
+    """Восстанавливает напоминания после рестарта бота.
+    - У расписаний типа "каждую среду" / "1 и 15 числа" дата всегда пересчитывается
+      от текущего календаря — рестарт им не вредит.
+    - У обычного интервала (в т.ч. дефолтного, без явного расписания) — раньше
+      каждый рестарт откладывал напоминание на полный интервал заново. Теперь
+      используем сохранённое АБСОЛЮТНОЕ время срабатывания: если оно уже прошло
+      (пока бот был выключен) — напомним почти сразу, а не молчим ещё N дней."""
     if not CHAT_ID or not job_queue: return
-    restored = 0
-    for did, d in debts.items():
+    now = datetime.now(KYIV_TZ)
+    restored_sched = 0
+    restored_timer = 0
+    for did in debts:
         sched_str = get_setting(f"debt_schedule_{did}")
+        sched = None
         if sched_str:
+            try: sched = json.loads(sched_str)
+            except Exception: sched = None
+        if sched and sched.get("type") in ("weekday", "monthdays"):
             try:
                 _schedule_debt_reminder(job_queue, did, CHAT_ID, sched_str)
-                restored += 1
+                restored_sched += 1
+                continue
             except Exception as e:
                 logger.error(f"restore_debt_reminder {did}: {e}")
-        else:
-            # Нет расписания — ставим дефолтное (каждые 2 недели)
-            default_sched = json.dumps({"type":"interval","days":14})
-            job_queue.run_once(send_debt_reminder,
-                when=get_reminder_interval(CHAT_ID),
-                data={"debt_id":did,"chat_id":CHAT_ID},
-                name=f"debt_{did}")
-    logger.info(f"restore_debt_reminders: восстановлено {restored}, дефолт для {len(debts)-restored}")
+                continue
+        # interval-расписание (включая дефолтное без явного расписания)
+        due_str = get_setting(f"debt_reminder_due_{did}")
+        remaining = None
+        if due_str:
+            try:
+                due = datetime.fromisoformat(due_str)
+                remaining = due - now
+            except Exception:
+                remaining = None
+        if remaining is None:
+            remaining = get_reminder_interval(CHAT_ID)
+        if remaining.total_seconds() < 30:
+            remaining = timedelta(seconds=30)  # срок уже настал, пока бот был выключен — напомним почти сразу
+        _arm_debt_reminder(job_queue, did, CHAT_ID, remaining)
+        restored_timer += 1
+    logger.info(f"restore_debt_reminders: по расписанию {restored_sched}, по таймеру {restored_timer}")
 
-async def send_weekly_insight(context: ContextTypes.DEFAULT_TYPE):
-    cid = (context.job.data or {}).get("chat_id") or CHAT_ID
-    if not cid: return
-    recs = get_week_records()
-    month_recs = get_current_month_records()
-    if not recs:
-        await context.bot.send_message(chat_id=cid, text="📭 За эту неделю данных нет."); return
-    s = analyze_records(recs)
-    lines = ["🧠 *Инсайт недели*\n"]
-    if s["by_day"]:
-        td = max(s["by_day"], key=s["by_day"].get)
-        avg = s["total"] / 7
-        if s["by_day"][td] > avg * 1.5:
-            lines.append(f"📅 Дорогой день: *{td}* (+{int(s['by_day'][td]/avg*100-100)}% от среднего)")
-    if s["by_category"]:
-        tc = max(s["by_category"], key=s["by_category"].get)
-        pct = int(s["by_category"][tc] / s["total"] * 100)
-        lines.append(f"{get_category_emoji(tc)} Топ: *{tc}* — {pct}%")
-    if month_recs:
-        ms_data = analyze_records(month_recs)
-        avg_day = ms_data["total"] / datetime.now(KYIV_TZ).day
-        lines.append(f"📈 Прогноз месяца: *~{fmt(avg_day*30)} ₴*")
-    lines.append(f"\n💰 За неделю: *{fmt(s['total'])} ₴* ({s['count']} записей)")
-    await context.bot.send_message(chat_id=cid, text="\n".join(lines), parse_mode="Markdown")
-
-async def send_morning_briefing(context: ContextTypes.DEFAULT_TYPE):
-    cid = (context.job.data or {}).get("chat_id") or CHAT_ID
-    if not cid: return
-    bs = get_budget_status(cid)
-    sal = get_salary_info(cid)
-    now = datetime.now(KYIV_TZ)
-    day_names_short = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-    day_name = day_names_short[now.weekday()]
-    lines = [f"☀️ *Доброе утро! {now.strftime('%d.%m')} ({day_name})*\n"]
-
-    # Вчерашние траты
-    yesterday_recs = get_yesterday_records()
-    yesterday_spent = sum_records(yesterday_recs)
-    if yesterday_spent > 0:
-        lines.append(f"📌 *Вчера потрачено: {fmt(yesterday_spent)} ₴*")
-        if yesterday_recs:
-            sk = get_sum_key(yesterday_recs)
-            # Топ-3 траты за вчера по сумме
-            top3 = sorted(yesterday_recs, key=lambda r: float(r.get(sk, 0) or 0), reverse=True)[:3]
-            for r in top3:
-                cat = r.get("Категория") or "?"
-                amt = float(r.get(sk, 0) or 0)
-                desc = r.get("Описание") or ""
-                # Если описание пустое — используем категорию
-                label = desc if desc and desc not in ("—", "-", "") else cat
-                em = get_category_emoji(cat)
-                lines.append(f"   {em} {label} — *{fmt(amt)} ₴*")
-    else:
-        lines.append("📌 Вчера трат не было 👌")
-
-    lines.append("")
-
-    # Бюджет (с прогресс-баром)
-    if bs:
-        pct = bs["percent"]
-        filled = pct // 10
-        bar = "█" * filled + "░" * (10 - filled)
-        status_icon = "🟢" if pct < 70 else "🟡" if pct < 90 else "🔴"
-        lines.append(f"{status_icon} Бюджет: [{bar}] *{pct}%*")
-        lines.append(f"   Потрачено: {fmt(bs['spent'])} / {fmt(bs['budget'])} ₴")
-        # Лимит на сегодня = остаток / дни до зарплаты
-        sal_day = get_salary_day(cid)
-        if now.day < sal_day:
-            days_to_sal = sal_day - now.day
-        else:
-            nm = (now.replace(day=1) + timedelta(days=32)).replace(day=1)
-            days_to_sal = (nm.replace(day=min(sal_day, 28)) - now).days
-        if days_to_sal > 0 and bs["left"] > 0:
-            daily_limit = bs["left"] / days_to_sal
-            lines.append(f"   💡 Лимит сегодня: *{fmt(daily_limit)} ₴* (до зарплаты {days_to_sal} дн.)")
-        elif bs["left"] <= 0:
-            lines.append(f"   ❗ Бюджет превышен на *{fmt(abs(bs['left']))} ₴*")
-    elif sal and sal.get("amount"):
-          # Нет бюджета, но есть зарплата
-        spent = sum_records(get_period_records(cid))
-        left = float(sal["amount"]) - spent
-        sal_day = sal["day"]
-        if now.day < sal_day:
-            days_to_sal = sal_day - now.day
-        else:
-            nm = (now.replace(day=1) + timedelta(days=32)).replace(day=1)
-            days_to_sal = (nm.replace(day=min(sal_day, 28)) - now).days
-        pct = min(int(spent / float(sal["amount"]) * 100), 100)
-        filled = pct // 10
-        bar = "█" * filled + "░" * (10 - filled)
-        status_icon = "🟢" if pct < 70 else "🟡" if pct < 90 else "🔴"
-        lines.append(f"{status_icon} Зарплата: [{bar}] *{pct}%*")
-        lines.append(f"   Потрачено: {fmt(spent)} / {fmt(float(sal['amount']))} ₴")
-        if days_to_sal > 0 and left > 0:
-            lines.append(f"   💡 Можно тратить: *{fmt(left/days_to_sal)} ₴/день*")
-
-    # Траты за текущий период
-    period_recs = get_period_records(cid) if (bs or sal) else get_current_month_records()
-    period_spent = sum_records(period_recs)
-    if period_spent > 0 and not (bs or sal):
-        lines.append(f"\n📊 За месяц: *{fmt(period_spent)} ₴*")
-
-    if len(lines) > 2:
-        await context.bot.send_message(chat_id=cid, text="\n".join(lines), parse_mode="Markdown")
-
-# ── КЛАВИАТУРА ───────────────────────────────────────────────────────────────
+# ── КЛАВИАТУРЫ ───────────────────────────────────────────────────────────────
 MAIN_KB = ReplyKeyboardMarkup([
-    [KeyboardButton("💰 Финансы"), KeyboardButton("📊 Аналитика")],
-    [KeyboardButton("💸 Долги"),   KeyboardButton("🎯 Цели")],
-    [KeyboardButton("💱 Курс валют"), KeyboardButton("⚙️ Прочее")],
+    [KeyboardButton("💸 Долги"), KeyboardButton("🔁 Регулярные долги")],
+    [KeyboardButton("🔄 Регулярные платежи"), KeyboardButton("💱 Курс валют")],
 ], resize_keyboard=True)
 
 def inline_kb(buttons: list[list]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t,d in row] for row in buttons])
 
-FINANCE_KB = inline_kb([
-    [("📊 Статистика","menu_stats"),("💰 Бюджет","menu_budget")],
-    [("💵 Зарплата","menu_salary"),("📊 Сравнение","menu_compare")],
-])
-ANALYTICS_KB = inline_kb([
-    [("📅 Неделя","menu_week"),("📆 Месяц","menu_month")],
-    [("🪞 Прошлое я","menu_past"),("💸 Привычки","menu_habits")],
-    [("💡 Советы","menu_advice")],
-])
-OTHER_KB = inline_kb([
-    [("💡 Советы","menu_advice"),("💵 Зарплата","menu_salary")],
-    [("🪞 Прошлое я","menu_past"),("💸 Привычки","menu_habits")],
-    [("⏰ Напоминания","menu_reminder"),("🏷 Категории","menu_categories")],
-    [("💳 Рассрочки","menu_installments"),("🔄 Автоплатежи","menu_recurring")],
-])
 REMINDER_KB = inline_kb([
     [("1 день","reminder_1"),("3 дня","reminder_3")],
     [("1 неделю","reminder_7"),("2 недели","reminder_14")],
     [("3 недели","reminder_21"),("1 месяц","reminder_30")],
 ])
 
-# ── ВСПОМОГАТЕЛЬНАЯ: клавиатура выбора категории для суммы ──────────────────
-def build_category_kb(amount: float) -> InlineKeyboardMarkup:
-    """Создаёт инлайн-клавиатуру выбора категории для суммы без описания."""
-    cats = get_all_categories()
-    rows = []
-    row = []
-    for i, cat in enumerate(cats):
-        emoji = get_category_emoji(cat)
-        # callback_data: quick_{cat}_{amount}  — cat может содержать пробелы и /
-        # используем индекс категории чтобы не ломать split
-        btn_data = f"qcat_{i}_{amount}"
-        row.append((f"{emoji} {cat}", btn_data))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    return inline_kb(rows)
-
-async def cmd_stats_inline(chat_id, context):
-    now = datetime.now(KYIV_TZ)
-    period_start = get_period_start(chat_id)
-    recs = get_period_records(chat_id)
-    if not recs:
-        await context.bot.send_message(chat_id=chat_id, text="📭 В этом месяце ещё нет записей."); return
-    s = analyze_records(recs)
-    days_in_period = max((now - period_start).days + 1, 1)
-    avg = s["total"] / days_in_period
-    period_label = f"с {period_start.strftime('%d.%m')}"
-    lines = [f"📊 *Статистика {period_label}* ({s['count']} записей)\n"]
-    lines += _cat_lines(s)
-    lines += [f"\n💰 *Итого: {fmt(s['total'])} ₴*", f"📈 Среднее: *{fmt(avg)} ₴/день*"]
-    bs = get_budget_status(chat_id)
-    if bs:
-        bar = "█"*(bs["percent"]//10) + "░"*(10-bs["percent"]//10)
-        lines += [f"\n{'🟢' if bs['percent']<70 else '🟡' if bs['percent']<90 else '🔴'} Бюджет: [{bar}] {bs['percent']}%",
-                  f"Потрачено: *{fmt(bs['spent'])} ₴* / {fmt(bs['budget'])} ₴",
-                  f"Осталось: *{fmt(bs['left'])} ₴*"]
-    lines += _leak_lines(s)
-    await context.bot.send_message(chat_id=chat_id, text="\n".join(lines), parse_mode="Markdown")
-
-async def cmd_budget_inline(chat_id, context):
-    bs = get_budget_status(chat_id)
-    if not bs:
-        await context.bot.send_message(chat_id=chat_id, text="💰 Бюджет не установлен.\n\nНапиши: «Бюджет 20000»"); return
-    pct = bs["percent"]
-    bar = "█"*(pct//10) + "░"*(10-pct//10)
-    status = "🟢" if pct<70 else "🟡" if pct<90 else "🔴"
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=f"💰 *Бюджет на месяц*\n\n{status} [{bar}] *{pct}%*\n\n"
-             f"Бюджет: *{fmt(bs['budget'])} ₴*\nПотрачено: *{fmt(bs['spent'])} ₴*\nОсталось: *{fmt(bs['left'])} ₴*",
-        parse_mode="Markdown")
-
-def _cat_lines(stats: dict, limit: int = None) -> list:
-    items = sorted(stats["by_category"].items(), key=lambda x: -x[1])
-    if limit: items = items[:limit]
-    lines = []
-    for cat, amt in items:
-        pct = int(amt / stats["total"] * 100)
-        lines.append(f"{get_category_emoji(cat)} {cat}: *{fmt(amt)} ₴* ({pct}%)")
-    return lines
-
-def _leak_lines(stats: dict) -> list:
-    if not stats.get("leaks"): return []
-    lines = ["\n💸 *Частые траты:*"]
-    for desc, d in list(stats["leaks"].items())[:3]:
-        lines.append(f"• {desc}: {d['count']}× = *{fmt(d['total'])} ₴*")
-    return lines
-
 # ── HANDLERS ─────────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    _records_cache.clear(); _settings.clear()
-    load_settings(); load_user_categories()
+    _settings.clear()
+    load_settings()
     debts.clear(); debt_counter[0] = 0; load_debts()
-    goals.clear(); goal_counter[0] = 0; load_goals()
-    installments.clear(); installment_counter[0] = 0; load_installments()
     recurring.clear(); _recurring_counter[0] = 0; load_recurring()
+    recurring_debts.clear(); _recurring_debts_counter[0] = 0; load_recurring_debts()
     await update.message.reply_text(
-        "👋 Привет! Я твой финансовый *AI-агент*.\n\n"
+        "👋 Привет! Я слежу за долгами и регулярными платежами.\n\n"
         "Просто пиши как обычно:\n"
-        "🛒 «Снюс 800» — запишу трату\n"
         "💸 «Дал Саше 500» — запишу что Саша должен тебе\n"
-        "💰 «Бюджет 25000» — установлю бюджет\n"
-        "💵 «Зарплата 6го 30000» — запомню\n"
-        "🎯 «Накопить на iPhone 25000» — создам цель\n"
-        "❓ «Сколько потратил на еду?» — отвечу\n\n"
-        "_Понимаю русский, украинский и несколько команд сразу_ 🧠",
+        "✅ «Саша вернул 500» — закрою/уменьшу долг\n"
+        "🔁 «Саня должен скидывать 2000 каждый месяц 5го» — регулярный долг\n"
+        "🔄 «Учёба каждый месяц 24го 3000» — регулярный платёж (напомню за день)\n"
+        "💱 «100 баксов в гривны» — конвертирую по курсу НБУ\n\n"
+        "_Понимаю русский и украинский_ 🧠",
         parse_mode="Markdown", reply_markup=MAIN_KB)
 
-async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ Анализирую...")
-    await cmd_stats_inline(update.effective_chat.id, context)
-
-async def cmd_budget(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await cmd_budget_inline(update.effective_chat.id, context)
-
-async def cmd_salary(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    status = build_salary_status(update.effective_chat.id)
-    if not status:
-        await update.message.reply_text("💵 Зарплата не установлена.\n\nНапиши: «Зарплата 25» или «Зарплата 25 числа 35000»")
-    else:
-        await update.message.reply_text(status, parse_mode="Markdown")
-
 async def cmd_debts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = build_debts_msg()
+    msg = await build_debts_msg()
     if debts:
         kb = inline_kb([[("✅ Отметить погашенным","show_debts")]])
         await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
     else:
         await update.message.reply_text(msg, parse_mode="Markdown")
 
-async def cmd_goals(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = build_goals_msg()
-    kb = inline_kb([[("➕ Пополнить цель","goal_deposit"),("🗑 Закрыть цель","goal_close")]])
-    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb if goals else None)
-
-async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ Формирую отчёт...")
-    await update.message.reply_text(build_weekly_report(), parse_mode="Markdown")
-
-async def cmd_month(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ Формирую отчёт...")
-    await update.message.reply_text(build_monthly_report(), parse_mode="Markdown")
-
-async def cmd_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cur = reminder_label(update.effective_chat.id)
-    await update.message.reply_text(
-        f"⏰ *Напоминания о долгах*\n\nТекущий интервал: *{cur}*\n\nВыбери:",
-        parse_mode="Markdown", reply_markup=REMINDER_KB)
-
-async def cmd_rates(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ Запрашиваю курс...")
-    msg = await build_rates_msg()
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-async def cmd_installments(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = build_installments_msg()
-    if installments:
-        kb = inline_kb([[("💳 Внести платёж","inst_pay_menu"),("🗑 Закрыть","inst_close_menu")]])
+async def cmd_recdebts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = build_recurring_debts_msg()
+    if recurring_debts:
+        kb = inline_kb([[("🗑 Удалить регулярный долг","recdebt_del_menu")]])
         await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
     else:
         await update.message.reply_text(msg, parse_mode="Markdown")
@@ -1911,6 +1058,17 @@ async def cmd_recurring(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
     else:
         await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def cmd_rates(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("⏳ Запрашиваю курс...")
+    msg = await build_rates_msg()
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def cmd_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cur = reminder_label(update.effective_chat.id)
+    await update.message.reply_text(
+        f"⏰ *Напоминания о долгах (по умолчанию)*\n\nТекущий интервал: *{cur}*\n\nВыбери:",
+        parse_mode="Markdown", reply_markup=REMINDER_KB)
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🎙 Распознаю...")
@@ -1931,21 +1089,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
 
     routes = {
-        "📊 Статистика": cmd_stats, "📅 Отчёт за неделю": cmd_week,
-        "📆 Отчёт за месяц": cmd_month, "💰 Бюджет": cmd_budget,
-        "💸 Долги": cmd_debts, "💵 Зарплата": cmd_salary,
-        "🎯 Цели": cmd_goals, "💱 Курс валют": cmd_rates,
+        "💸 Долги": cmd_debts,
+        "🔁 Регулярные долги": cmd_recdebts,
+        "🔄 Регулярные платежи": cmd_recurring,
+        "💱 Курс валют": cmd_rates,
     }
     if text in routes: await routes[text](update, context); return
-    if text == "💰 Финансы":
-        await update.message.reply_text("💰 *Финансы*:", parse_mode="Markdown", reply_markup=FINANCE_KB); return
-    if text == "📊 Аналитика":
-        await update.message.reply_text("📊 *Аналитика*:", parse_mode="Markdown", reply_markup=ANALYTICS_KB); return
-    if text == "⚙️ Прочее":
-        await update.message.reply_text("⚙️ *Прочее*:", parse_mode="Markdown", reply_markup=OTHER_KB); return
-    if text == "🎯 Цели": await cmd_goals(update, context); return
 
-    # ── ПРИОРИТЕТ 0.4: ввод своих чисел месяца для напоминания ─────────────────
+    # ── ввод своих чисел месяца для напоминания о долге ─────────────────────
     if "debt_custom_sched_id" in context.user_data:
         did = context.user_data.pop("debt_custom_sched_id")
         nums = re.findall(r"\b(\d{1,2})\b", text)
@@ -1963,12 +1114,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🤔 Не понял числа. Напиши например: `1 и 24`",
                                         parse_mode="Markdown"); return
 
-    # ── ПРИОРИТЕТ 0.5: ввод своего процента по долгу ────────────────────────
+    # ── ввод своего процента по долгу ────────────────────────────────────────
     if "debt_rate_id" in context.user_data:
         did = context.user_data.pop("debt_rate_id")
         try:
             raw = text.strip().replace(",",".")
-            # Поддержка: "36 год" → годовой → делим на 12
             is_annual = bool(re.search(r"год|annual|year|%\s*год", raw, re.IGNORECASE))
             rate_raw = float(re.sub(r"[^\d.]", "", raw))
             rate = round(rate_raw / 12, 2) if is_annual else rate_raw
@@ -1985,7 +1135,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🤔 Не понял процент. Введи число, например: `2.5`",
                                         parse_mode="Markdown"); return
 
-    # ── ПРИОРИТЕТ 1: частичное погашение долга ──────────────────────────────
+    # ── частичное погашение долга ────────────────────────────────────────────
     if "partial_debt_id" in context.user_data:
         did = context.user_data.get("partial_debt_id")
         idx = context.user_data.get("partial_amt_idx", 0)
@@ -2004,103 +1154,54 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     else:
                         ea["amount"] = new_val
                         msg = f"✅ *{d['name']}* вернул *{fmt(amount)} {sym}*\n📊 Остаток: *{fmt(new_val)} {sym}*"
+                    ok = True
                     if not ex_ams:
-                        debts.pop(did); mark_paid(did)
+                        debts.pop(did); ok = mark_paid(did)
                         msg += "\n\n🎉 *Долг полностью закрыт!*"
                     else:
                         debts[did]["amounts"] = ex_ams
-                        update_debt_amounts(did, ex_ams)
+                        ok = update_debt_amounts(did, ex_ams)
+                    if not ok:
+                        msg += "\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
                     del context.user_data["partial_debt_id"]
                     context.user_data.pop("partial_amt_idx", None)
                     await update.message.reply_text(msg, parse_mode="Markdown")
                     return
         except (ValueError, TypeError):
             pass
-        # Ввели не число — отмена
         del context.user_data["partial_debt_id"]
         context.user_data.pop("partial_amt_idx", None)
 
-    # ── ПРИОРИТЕТ 2: пополнение цели ────────────────────────────────────────
-    if "goal_deposit_id" in context.user_data:
-        gid = context.user_data.get("goal_deposit_id")
-        try:
-            amount = float(text.strip().replace(",",".").replace(" ",""))
-            if amount > 0 and gid in goals:
-                g = goals[gid]
-                g["saved"] = min(g["saved"] + amount, g["target"])
-                update_goal_saved(gid, g["saved"])
-                pct = min(int(g["saved"] / g["target"] * 100), 100)
-                bar = build_goal_bar(g["saved"], g["target"])
-                msg = f"🎯 *{g['name']}*\n[{bar}] {pct}%\n{fmt(g['saved'])} / {fmt(g['target'])} ₴"
-                if g["saved"] >= g["target"]:
-                    msg += "\n\n🎉 *Цель достигнута!*"
-                    goals.pop(gid); close_goal(gid)
-                del context.user_data["goal_deposit_id"]
-                await update.message.reply_text(msg, parse_mode="Markdown")
-                return
-        except (ValueError, TypeError):
-            pass
-        del context.user_data["goal_deposit_id"]
-
-    # ── ПРОСТО ЧИСЛО: спрашиваем категорию ──────────────────────────────────
-    # Срабатывает когда пользователь пишет только сумму без описания
-    # Примеры: "1650", "500", "3к", "1.5к", "200 грн"
-    just_number_match = JUST_NUMBER_PATTERN.match(text.strip())
-    if just_number_match:
-        amount_raw = just_number_match.group(1).strip().replace(" ", "").replace(",", ".")
-        mult = 1000 if re.search(r"[кК](?:р|ривень|уб)?$|тис", amount_raw, re.IGNORECASE) else 1
-        amount_clean_str = re.sub(r"[кКтТис]+.*$", "", amount_raw, flags=re.IGNORECASE)
-        try:
-            amount_val = float(amount_clean_str) * mult
-            if amount_val > 0:
-                set_ctx(chat_id, pending_amount=amount_val)
-                kb = build_category_kb(amount_val)
-                await update.message.reply_text(
-                    f"💰 *{fmt(amount_val)} ₴* — что это?\n\nВыбери категорию:",
-                    parse_mode="Markdown",
-                    reply_markup=kb
-                )
-                return
-        except (ValueError, TypeError):
-            pass  # не смогли распарсить — идём дальше обычным путём
-
-    # Быстрый undo
-    if re.search(r"(удал|убер|скасу|відмін|cancel|undo).*(останн|последн|last|запис|трат|витрат)", text, re.IGNORECASE) or \
-       re.match(r"(удал|убер|скасу|відмін)[иьує]?\s*$", text.strip(), re.IGNORECASE):
-        try:
-            all_recs = get_all_records()
-            sh = get_sheet()
-            if all_recs:
-                last = all_recs[-1]
-                row_idx = len(all_recs) + 1
-                sk = get_sum_key(all_recs)
-                sh.delete_rows(row_idx)
-                _invalidate("sheet1")
-                cat = last.get("Категория","?")
-                await update.message.reply_text(
-                    f"🗑 *Удалено*\n{get_category_emoji(cat)} *{last.get('Описание','?')}* — *{fmt(float(last.get(sk,0)))} ₴*",
-                    parse_mode="Markdown"); return
-        except Exception as e:
-            logger.error(f"undo fallback: {e}")
-
-    # Быстрый fallback: добавить категорию
-    _cat_m = re.match(
-        r"(?:добав[ьи]|add|нова\s+категор\w*|новая\s+категор\w*)\s+(?:категор\w*\s+)?(\w[\w\s-]{1,29})",
-        text.strip(), re.IGNORECASE
-    )
-    if _cat_m:
-        cat_name = _cat_m.group(1).strip().capitalize()
-        if cat_name and cat_name.lower() not in [c.lower() for c in get_all_categories()]:
-            save_user_category(cat_name)
-            em = get_category_emoji(cat_name)
-            await update.message.reply_text(
-                f"✅ Категория {em} *{cat_name}* добавлена!\nТеперь пиши: «{cat_name} 1500»",
-                parse_mode="Markdown"); return
-
     await process(update, context, text)
 
-
 # ── REGEX-РОУТЕР ──────────────────────────────────────────────────────────────
+def _parse_recurring_phrase(t: str):
+    """Достаёт (день_месяца, сумма) из фразы вида '... каждый месяц 5-го ... 2000 ...'
+    НЕЗАВИСИМО от того, в каком порядке в предложении идут день и сумма —
+    старый вариант ломался на любой перестановке слов и путал день с суммой."""
+    day_m = re.search(r"кажд\w*\s+мес\w*\s+(\d{1,2})[-\s]?(?:го|е|ого|числа)?", t, re.IGNORECASE) \
+         or re.search(r"(\d{1,2})[-\s]?(?:го|ого)?\s+числ\w*\s+кажд\w*\s+мес\w*", t, re.IGNORECASE)
+    if not day_m: return None, None
+    day = int(day_m.group(1))
+    if not 1 <= day <= 31: return None, None
+    day_start, day_end = day_m.span(1)
+    amount = None
+    for am in re.finditer(r"(\d[\d\s.,]*)\s*(?:(к|тыс)\b)?\s*(?:₴|грн|гривень|гривен)?", t, re.IGNORECASE):
+        a_start, a_end = am.span(1)
+        if a_start < day_end and a_end > day_start:
+            continue  # это и есть число дня месяца — не считаем его суммой
+        raw = am.group(1).strip().replace(" ", "").replace(",", ".")
+        if not raw or raw == ".": continue
+        mult = 1000 if (am.group(2) and am.group(2).lower() in ("к","тыс")) else 1
+        try:
+            val = float(raw) * mult
+        except ValueError:
+            continue
+        if val > 0:
+            amount = val
+            break
+    return day, amount
+
 def _regex_route(text: str) -> list | None:
     t = text.strip()
 
@@ -2112,253 +1213,162 @@ def _regex_route(text: str) -> list | None:
     )
     if m_remind:
         name_hint = m_remind.group(1).strip().rstrip("аяоуьий").strip().capitalize()
-        # Убираем падежные окончания: "Саши" → "Саша", "Артёма" → "Артём — ищем в debts
         sched_text = m_remind.group(2).strip()
-        # Нечёткий поиск имени среди существующих долгов
         found_name = name_hint
         for d in debts.values():
             dname = d["name"].lower()
             hint_low = name_hint.lower()
-            # Совпадение по началу имени (минимум 3 символа)
             if len(hint_low) >= 3 and (dname.startswith(hint_low[:3]) or hint_low.startswith(dname[:3])):
-                found_name = d["name"]
-                break
+                found_name = d["name"]; break
             if hint_low in dname or dname in hint_low:
-                found_name = d["name"]
-                break
+                found_name = d["name"]; break
         return [{"action":"debt_remind_schedule","name":found_name,"schedule_text":sched_text}]
 
-    # Рассрочка — оплата (до проверки не-трат чтобы не пропустить)
-    if re.search(r"оплатил|заплатил|внёс|вніс", t, re.IGNORECASE) and \
-       re.search(r"рассрочк|розстрочк|платіж|платеж", t, re.IGNORECASE):
-        # Ищем имя рассрочки
-        m = re.search(r"(?:рассрочк[уи]?|розстрочк[уи]?|платіж|платеж)\s+([А-ЯЁа-яёіїєa-zA-Z][^\d\n]{1,30}?)(?:\s+(\d[\d.,\s]*))?$", t, re.IGNORECASE)
-        name_hint = m.group(1).strip() if m else ""
-        amount_raw = m.group(2).strip() if (m and m.group(2)) else "0"
-        try: amount = float(amount_raw.replace(",",".").replace(" ",""))
-        except: amount = 0
-        return [{"action":"installment_pay","name":name_hint,"amount":amount}]
+    # Возврат долга — "Имя [все] вернул/отдал [все] [сумма] [валюта]".
+    # Раньше это целиком отдавалось ИИ, а reasoning-модель на простых фразах
+    # вроде "Имя отдал 100 крон" иногда даже при temperature=0 отвечала
+    # то debt_return, то question, то пустым массивом — возврат долга
+    # ловил себя нестабильно. Детерминированный разбор частого случая убирает
+    # эту нестабильность; всё более сложное (без имени в начале фразы,
+    # с контекстом "ещё" и т.п.) по-прежнему идёт через ИИ.
+    if not re.match(r"^\s*я\s+", t, re.IGNORECASE):
+        m_return = re.match(
+            r"^([А-ЯЁа-яёіїєA-Za-z][а-яёіїєa-zA-Z]{1,20})\s+"
+            r"(?:(все|всё)\s+)?"
+            r"(?:вернул|вернула|повернув|повернула|віддав|віддала|отдал|отдала)\s*"
+            r"(все|всё)?\s*"
+            r"(\d[\d\s.,]*)?\s*"
+            r"(грн\w*|гривень|гривен|₴|uah|долар\w*|доллар\w*|бакс\w*|usd|\$|євро\w*|евро\w*|eur|€|крон\w*|kč|czk)?",
+            t, re.IGNORECASE
+        )
+        if m_return:
+            name = m_return.group(1).strip().capitalize()
+            all_flag = bool(m_return.group(2) or m_return.group(3))
+            action = {"action":"debt_return","name":name}
+            if m_return.group(4) and not all_flag:
+                raw = m_return.group(4).strip().replace(" ", "").replace(",", ".")
+                try:
+                    amt = float(raw)
+                    if amt > 0:
+                        action["amount"] = amt
+                        action["currency"] = _detect_currency(t)
+                except ValueError:
+                    pass
+            return [action]
 
-    # Регулярный платёж — "учёба каждый месяц 24го 3000"
-    m = re.search(
-        r"(.+?)\s+каждый?\s+мес\w*\s+(\d{1,2})-?(?:го|числа)?\s+(\d[\d.,\s]*(?:к)?)"
-        r"|(.+?)\s+(\d{1,2})-?(?:го|числа)\s+каждый?\s+мес\w*\s+(\d[\d.,\s]*(?:к)?)",
-        t, re.IGNORECASE
-    )
-    if m:
-        try:
-            g = m.groups()
-            if g[0]:  # первый вариант
-                name, day_s, amt_s = g[0].strip(), g[1], g[2]
-            else:     # второй вариант
-                name, day_s, amt_s = g[3].strip(), g[4], g[5]
-            name = name.capitalize()
-            day = int(day_s)
-            amt_s = amt_s.strip().replace(" ","").replace(",",".")
-            mult = 1000 if amt_s.lower().endswith("к") else 1
-            amt_s = re.sub(r"[кК]$","",amt_s)
-            amount = float(amt_s) * mult
-            if 1 <= day <= 31 and amount > 0:
-                return [{"action":"recurring_new","name":name,"amount":amount,"day":day,"category":"Другое","emoji":"🔄"}]
-        except: pass
+    is_debtish = re.search(r"должен|винен|повинен", t, re.IGNORECASE) and \
+                 re.search(r"скид[ыи]ва|присыла|пересыла|переводит|отправля|надсила", t, re.IGNORECASE)
+    is_recurring_phrase = re.search(r"кажд\w*\s+мес\w*", t, re.IGNORECASE)
 
-    # Не-траты → LLM
-    if NON_EXPENSE_PATTERNS.search(t):
-        logger.info(f"RegexRouter: пропуск (не-трата) '{t[:50]}'")
-        return None
+    # Регулярный ДОЛГ — "Саня должен скидывать/присылать 2000 каждый месяц 5го"
+    # (в любом порядке слов: день и сумма ищутся независимо друг от друга)
+    if is_debtish and is_recurring_phrase:
+        day, amount = _parse_recurring_phrase(t)
+        # Имя — это слово ПЕРЕД "должен/винен/повинен", а не первое слово фразы:
+        # раньше брали первое слово безусловно, и любое вступление ("напомни",
+        # "добавь" и т.п.) перед именем записывалось в таблицу как имя должника.
+        name_m = re.search(r"([А-ЯЁа-яёіїєA-Za-z]{2,20})\s+(?:должен|винен|повинен)", t, re.IGNORECASE)
+        currency = _detect_currency(t)
+        if day and amount and name_m:
+            name = name_m.group(1).strip().capitalize()
+            return [{"action":"recurring_debt_new","name":name,"amount":amount,"day":day,"currency":currency,"note":""}]
+        return None  # похоже на регулярный долг, но не разобрали — пусть решает ИИ
 
-    # Долги → LLM
-    if DEBT_PATTERNS.search(t):
-        logger.info(f"RegexRouter: пропуск (долг) '{t[:50]}'")
-        return None
+    # Регулярный ПЛАТЁЖ — "учёба каждый месяц 24го 3000" (я плачу, не мне должны)
+    if is_recurring_phrase and not is_debtish:
+        day, amount = _parse_recurring_phrase(t)
+        if day and amount:
+            name_m = re.match(r"^(.+?)\s+кажд\w*\s+мес\w*", t, re.IGNORECASE)
+            name = name_m.group(1).strip().capitalize() if name_m else "Платёж"
+            return [{"action":"recurring_new","name":name,"amount":amount,"day":day,"note":""}]
 
-    # Валютные суммы → LLM
-    if CURRENCY_AMOUNT_PATTERNS.search(t):
-        logger.info(f"RegexRouter: пропуск (валюта) '{t[:50]}'")
-        return None
-
-   
-    # Зарплата
-    m = re.search(
-        r"зарплат[аы]?\s+(\d{1,2})[-\s]?(?:го|числа|ого)?\s+(\d[\d\s.,]*(?:\s*к)?)"
-        r"|зарплат[аы]?\s+(\d[\d\s.,]*(?:\s*к)?)\s+(\d{1,2})[-\s]?(?:го|числа)",
-        t, re.IGNORECASE
-    )
-    if m:
-        g = [x for x in m.groups() if x]
-        try:
-            candidates = []
-            for x in g:
-                x_clean = x.strip().replace(" ","").replace(",",".")
-                mult = 1000 if x_clean.lower().endswith("к") else 1
-                x_clean = re.sub(r"[кК]$","",x_clean)
-                candidates.append(float(x_clean) * mult)
-            day = int(candidates[0]) if candidates[0] <= 31 else int(candidates[1])
-            amt = candidates[1] if candidates[0] <= 31 else candidates[0]
-            if 1 <= day <= 31 and amt > 0:
-                return [{"action":"salary_set","day":day,"amount":amt}]
-        except: pass
-
-    # Бюджет
-    m = re.search(r"бюджет[^\d]*(\d[\d\s]*(?:[.,]\d+)?(?:\s*к)?)", t, re.IGNORECASE)
-    if m:
-        s = m.group(1).strip().replace(" ","").replace(",",".")
-        mult = 1000 if s.lower().endswith("к") else 1
-        s = re.sub(r"[кК]$","",s)
-        try: return [{"action":"budget_set","amount":float(s)*mult}]
-        except: pass
-
-    # Трата: "кофе 85" или "85 кофе"
-    m = re.match(
-        r"^([а-яёіїєa-zA-Z][а-яёіїєa-zA-Z\w\s/-]{0,40}?)\s+"
-        r"(\d[\d\s]*(?:[.,]\d+)?(?:\s*к(?:р|ривень|уб)?|\s*тис(?:яч)?)?)\s*(?:₴|грн|грн\.?|uah)?$",
-        t, re.IGNORECASE
-    ) or re.match(
-        r"^(\d[\d\s]*(?:[.,]\d+)?(?:\s*к(?:р|ривень|уб)?|\s*тис(?:яч)?)?)\s*(?:₴|грн|uah)?\s+"
-        r"([а-яёіїєa-zA-Z][а-яёіїєa-zA-Z\w\s/-]{1,40})$",
-        t, re.IGNORECASE
-    )
-    if m:
-        g = m.groups()
-        def parse_amount(s):
-            s = s.strip().replace(" ","").replace(",",".")
-            mult = 1000 if re.search(r"к(?:р|ривень|уб)?$|тис", s, re.IGNORECASE) else 1
-            s = re.sub(r"[кКтТис]+.*$","",s,flags=re.IGNORECASE)
-            try: return float(s) * mult
-            except: return None
-        amt = parse_amount(g[1]) or parse_amount(g[0])
-        desc = (g[0] if parse_amount(g[1]) else g[1]).strip().lower()
-        if amt and amt > 0 and desc and not re.match(r"^\d", desc):
-            if DEBT_PATTERNS.search(desc): return None
-            cat_map = [
-                (["еда","продукт","обед","ужин","завтрак","кафе","ресторан","пицца","суши",
-                  "шаурма","бургер","кофе","чай","сок","доставка","магазин","ашан","сільпо",
-                  "атб","новус","перекус","снек","фрукт","хлеб","молоко","алко"], "Еда / продукты","🍔"),
-                (["такси","бензин","заправк","автобус","метро","маршрутк","парковк","мойк",
-                  "ремонт авто","запчаст","uber","bolt","поїзд","автовокзал"], "Транспорт","🚗"),
-                (["кино","игр","steam","netflix","spotify","боулинг","концерт","клуб",
-                  "розваг","підписк","subscription","iptv"], "Развлечения","🎮"),
-                (["аптек","лікарств","лекарств","врач","лікар","медиц","стоматолог","масаж","массаж",
-                  "парикмах","манікюр","маникюр","спортзал","фитнес","косметолог"], "Здоровье / аптека","💊"),
-                (["снюс","сигарет","вейп","кальян","никотин","zyn","velo","табак","тютюн"], "Никотин","🚬"),
-                (["гимнастик","йога","плаван","бокс","тренировк","тренуван","зал ","спорт ",
-                  "пробежк","бег","велосипед","воркаут","качалк"], "Спорт","💪"),
-                (["курс","учеб","навчан","репетитор","школ","универ","книг","образован",
-                  "english","урок","лекци","семинар"], "Образование","📚"),
-                (["одяг","одежд","обувь","шопинг","брюки","футболк","платт","куртк","сумк","взуття"], "Одежда","👕"),
-                (["комунальн","квартир","аренд","оренд","кварплат","жкх","свет","газ",
-                  "вода","інтернет","мобільн","мобильн","телефон"], "Коммунальные","🏠"),
-            ]
-            category, emoji = None, None  # если не нашли — пусть LLM сам разберётся
-            for keywords, cat, em in cat_map:
-                if any(k in desc for k in keywords):
-                    category, emoji = cat, em; break
-            for uc in _user_categories:
-                if uc.lower() in desc or desc in uc.lower():
-                    category = uc; emoji = get_category_emoji(uc); break
-            # Если категория не определена regex — отдаём LLM (он умнее)
-            if category is None:
-                return None
-            return [{"action":"expense","expenses":[{"amount":amt,"category":category,"description":desc.capitalize(),"emoji":emoji}]}]
     return None
 
-
 # ── LLM-РОУТЕР ───────────────────────────────────────────────────────────────
-ROUTER_SYSTEM = """Финансовый бот. Верни ТОЛЬКО JSON {{"actions":[...]}}.
+ROUTER_SYSTEM = """Бот учёта долгов и регулярных платежей. Верни ТОЛЬКО JSON {{"actions":[...]}}.
 
 ДЕЙСТВИЯ:
-expense: {{"action":"expense","expenses":[{{"amount":N,"category":"C","description":"D","emoji":"E"}}]}}
 debt_new: {{"action":"debt_new","name":"N","amounts":[{{"amount":N,"currency":"UAH"}}],"note":"","interest":0}}
 debt_add: {{"action":"debt_add","name":"N","amount":N,"currency":"UAH"}}
 debt_return: {{"action":"debt_return","name":"N","amount":N,"currency":"UAH"}}
 debt_remind: {{"action":"debt_remind","name":"N","minutes":N}}
 debt_remind_schedule: {{"action":"debt_remind_schedule","name":"N","schedule_text":"каждую среду"}}
-budget_set: {{"action":"budget_set","amount":N}}
-salary_set: {{"action":"salary_set","day":N,"amount":N}}
-goal_new: {{"action":"goal_new","name":"N","amount":N,"emoji":"E"}}
-goal_deposit: {{"action":"goal_deposit","amount":N,"goal_name":"N"}}
+recurring_new: {{"action":"recurring_new","name":"N","amount":N,"day":N,"note":""}}
+recurring_debt_new: {{"action":"recurring_debt_new","name":"N","amount":N,"day":N,"currency":"UAH","note":""}}
 convert: {{"action":"convert","amount":N,"from_currency":"USD","to_currency":"UAH"}}
-category_add: {{"action":"category_add","name":"N","emoji":"E"}}
-expense_delete: {{"action":"expense_delete","description":null,"amount":null,"category":null}}
-expense_edit: {{"action":"expense_edit","old_category":"C","new_category":"C","amount":null,"description":""}}
-installment_new: {{"action":"installment_new","name":"N","total":N,"monthly":N,"months":N}}
-installment_pay: {{"action":"installment_pay","name":"N","amount":0}}
-recurring_new: {{"action":"recurring_new","name":"N","amount":N,"day":N,"category":"C","emoji":"E"}}
 question: {{"action":"question","text":"T"}}
 
-КАТЕГОРИИ: "Еда / продукты","Транспорт","Развлечения","Здоровье / аптека","Никотин"
-ЗАПРЕЩЕНО использовать "Другое"! Придумай конкретную категорию (Одежда, Подарки, Ремонт, Музыка и т.д.)
-Пользовательские: {user_cats}
-МНЕ ДОЛЖНЫ: {debts} | ЦЕЛИ: {goals} | КОНТЕКСТ: {context}
+ДОЛГИ СЕЙЧАС: {debts} | КОНТЕКСТ: {context}
 
 ПРАВИЛА ДОЛГОВ (КРИТИЧНО!):
 - "дал/дав/позичив Имя сумму" → debt_new
 - "дал в долг Имя сумму под X%" → debt_new с interest=X
 - "Имя борг/долг сумма" → debt_new
-- "Имя вернул/повернув/отдал мне" → debt_return
-- НЕ путать: "я отдал Имя" ≠ debt_return
+- "Имя вернул/повернув/отдал(-а) [мне] сумму" → debt_return (даже без слова "мне" — если Имя ПОДЛЕЖАЩЕЕ, а не тот, кому дали)
+- НЕ путать: "я отдал Имени сумму" (я — подлежащее) ≠ debt_return, это игнорируется
+- ВАЖНО: если во фразе есть "каждый месяц" — это НИКОГДА не debt_new/debt_add,
+  это всегда recurring_new или recurring_debt_new (см. ниже)
 
-ПРАВИЛА РАССРОЧКИ:
-- "рассрочка/в рассрочку Название СУММА на N мес ПЛАТЁЖ" → installment_new
-- "оплатил рассрочку/платёж Название" → installment_pay
-- "оплатил рассрочку колёс/колёса/колёсо" — name="Колёса" (ищи ближайшее совпадение)
-
-ПРАВИЛА РЕГУЛЯРНЫХ ПЛАТЕЖЕЙ:
+ПРАВИЛА РЕГУЛЯРНЫХ ПЛАТЕЖЕЙ (я плачу, напомнить за день):
 - "учёба/курс/абонемент каждый месяц Nго СУММА" → recurring_new
-- "добавь регулярный платёж Название СУММА Nго числа" → recurring_new
+
+ПРАВИЛА РЕГУЛЯРНЫХ ДОЛГОВ (мне должны каждый месяц):
+- "Имя должен/скидывает/присылает мне СУММА каждый месяц Nго" (в любом порядке слов) → recurring_debt_new
+- Отличие от recurring_new: тут человек ДОЛЖЕН мне, а не я плачу за что-то
+- "day" = число месяца (1-31) из "каждый месяц N-го/числа", "amount" = отдельное
+  число из фразы — это два РАЗНЫХ числа, не путай их местами
 
 ДРУГИЕ ПРАВИЛА:
 - "3к"=3000 | рус/укр одинаково
 - несколько команд→все в массиве
-- "закинул/пополнил счет/карту" → question (не трата)
-- суммы с USD/EUR → currency="USD"/"EUR"
+- суммы с USD/EUR/крони/CZK → currency="USD"/"EUR"/"CZK"
+- "крон"/"крони"/"чеських крон"/"kč"/"czk" → currency="CZK"
+- регулярный долг тоже может быть в валюте — если есть "долар"/"євро"/"крон" → currency соответствующая, иначе "UAH"
+- вопрос не про долги/платежи/курс → question
 {{"actions": [...]}}"""
 
 async def route_message(text: str, chat_id, conv_ctx: dict) -> list:
-    debts_info = ", ".join(f"{d['name']}: {format_amounts(d['amounts']).replace('*','')}" for d in list(debts.values())[:5]) or "нет"
-    goals_info = ", ".join(f"{g['name']}: {fmt(g['saved'])}/{fmt(g['target'])}₴" for g in list(goals.values())[:3]) or "нет"
+    debts_info = ", ".join(f"{d['name']}: {format_amounts(d['amounts']).replace('*','')}" for d in list(debts.values())[:8]) or "нет"
     last_msgs = conv_ctx.get("last_messages",[])
     ctx_info = (f"имя: {conv_ctx.get('last_name','нет')}, "
                 f"действие: {conv_ctx.get('last_action','нет')}, "
                 f"последние: {'; '.join(last_msgs[-3:]) if last_msgs else 'нет'}")
-    user_cats_info = ", ".join(_user_categories) if _user_categories else "нет"
 
-    system = ROUTER_SYSTEM.format(context=ctx_info, debts=debts_info, goals=goals_info, user_cats=user_cats_info)
+    system = ROUTER_SYSTEM.format(context=ctx_info, debts=debts_info)
 
     messages = [
         {"role":"system","content":system},
-        {"role":"user","content":"снюс 800"},
-        {"role":"assistant","content":'{"actions":[{"action":"expense","expenses":[{"amount":800,"category":"Никотин","description":"снюс","emoji":"🚬"}]}]}'},
         {"role":"user","content":"дал Саше 500"},
         {"role":"assistant","content":'{"actions":[{"action":"debt_new","name":"Саша","amounts":[{"amount":500,"currency":"UAH"}],"note":""}]}'},
-        {"role":"user","content":"дал папе 2000"},
-        {"role":"assistant","content":'{"actions":[{"action":"debt_new","name":"Папа","amounts":[{"amount":2000,"currency":"UAH"}],"note":""}]}'},
         {"role":"user","content":"дал папе 55000 долларов"},
         {"role":"assistant","content":'{"actions":[{"action":"debt_new","name":"Папа","amounts":[{"amount":55000,"currency":"USD"}],"note":""}]}'},
-        {"role":"user","content":"папа борг 2000 доларів"},
-        {"role":"assistant","content":'{"actions":[{"action":"debt_new","name":"Папа","amounts":[{"amount":2000,"currency":"USD"}],"note":""}]}'},
-        {"role":"user","content":"папа долг + 55 000 доларів"},
+        {"role":"user","content":"папа долг + 55000 доларів"},
         {"role":"assistant","content":'{"actions":[{"action":"debt_add","name":"Папа","amount":55000,"currency":"USD"}]}'},
         {"role":"user","content":"Саша вернул 300"},
         {"role":"assistant","content":'{"actions":[{"action":"debt_return","name":"Саша","amount":300,"currency":"UAH"}]}'},
-        {"role":"user","content":"папа отдал 55000"},
-        {"role":"assistant","content":'{"actions":[{"action":"debt_return","name":"Папа","amount":55000,"currency":"UAH"}]}'},
         {"role":"user","content":"папа вернул 1000 долларов"},
         {"role":"assistant","content":'{"actions":[{"action":"debt_return","name":"Папа","amount":1000,"currency":"USD"}]}'},
-        {"role":"user","content":"пополнение счета 500"},
-        {"role":"assistant","content":'{"actions":[{"action":"question","text":"Пополнение счёта — не трата, ничего не записал."}]}'},
-        {"role":"user","content":"дал Саше 500 и бюджет 25к"},
-        {"role":"assistant","content":'{"actions":[{"action":"debt_new","name":"Саша","amounts":[{"amount":500,"currency":"UAH"}],"note":""},{"action":"budget_set","amount":25000}]}'},
-        {"role":"user","content":"зарплата 6-го 25 000"},
-        {"role":"assistant","content":'{"actions":[{"action":"salary_set","day":6,"amount":25000}]}'},
+        {"role":"user","content":"Меньшов отдал 450"},
+        {"role":"assistant","content":'{"actions":[{"action":"debt_return","name":"Меньшов","amount":450,"currency":"UAH"}]}'},
         {"role":"user","content":"100 баксів в гривні"},
         {"role":"assistant","content":'{"actions":[{"action":"convert","amount":100,"from_currency":"USD","to_currency":"UAH"}]}'},
-        {"role":"user","content":"сколько потратил на еду?"},
-        {"role":"assistant","content":'{"actions":[{"action":"question","text":"сколько потратил на еду?"}]}'},
+        {"role":"user","content":"дав Марку 2000 крон"},
+        {"role":"assistant","content":'{"actions":[{"action":"debt_new","name":"Марк","amounts":[{"amount":2000,"currency":"CZK"}],"note":""}]}'},
+        {"role":"user","content":"Игорь должен присылать мне каждый месяц 15-го по 3000"},
+        {"role":"assistant","content":'{"actions":[{"action":"recurring_debt_new","name":"Игорь","amount":3000,"day":15,"currency":"UAH","note":""}]}'},
+        {"role":"user","content":"Марк должен каждый месяц 10-го присылать 500 крон"},
+        {"role":"assistant","content":'{"actions":[{"action":"recurring_debt_new","name":"Марк","amount":500,"day":10,"currency":"CZK","note":""}]}'},
+        {"role":"user","content":"добавь регулярный платёж Спортзал 1200 3-го числа"},
+        {"role":"assistant","content":'{"actions":[{"action":"recurring_new","name":"Спортзал","amount":1200,"day":3,"note":""}]}'},
+        {"role":"user","content":"сколько мне всего должны?"},
+        {"role":"assistant","content":'{"actions":[{"action":"question","text":"сколько мне всего должны?"}]}'},
         {"role":"user","content":text},
     ]
     try:
-        raw = _llm(messages, max_tokens=500, temperature=0.0)
+        raw = _llm(messages, max_tokens=900, temperature=0.0, reasoning_effort="low")
+        if not raw:
+            logger.warning("route_message: пустой ответ модели, пробую ещё раз с большим лимитом")
+            raw = _llm(messages, max_tokens=1500, temperature=0.0, reasoning_effort="low")
         raw = _extract_json(raw, "{")
         result = json.loads(raw)
         actions = result.get("actions",[result])
@@ -2367,80 +1377,10 @@ async def route_message(text: str, chat_id, conv_ctx: dict) -> list:
         logger.error(f"route_message error: {e} | raw: {raw if 'raw' in dir() else '?'}")
         return [{"action":"unknown"}]
 
-
 async def execute_action(route: dict, update, context, chat_id: int, text: str, conv_ctx: dict) -> str | None:
     action = route.get("action","unknown")
 
-    if action == "expense":
-        expenses = route.get("expenses",[])
-        if not expenses: return "🤔 Не понял сумму. Например: «Кофе 85»"
-        date = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-        month_recs = get_current_month_records()
-        lines = ["✅ *Записано!*\n"]
-        new_cats_to_suggest = []
-        for exp in expenses:
-            amount = float(str(exp.get("amount",0)).replace(",","."))
-            if amount <= 0: continue
-            raw_cat = (exp.get("category") or "").strip()
-            # Определяем итоговую категорию — keep_new=True сохраняет то что придумала LLM
-            cat = fix_cat(raw_cat, keep_new=True) if raw_cat else "Другое"
-            is_new = cat not in get_all_categories() and cat != "Другое"
-            desc = exp.get("description","—")
-            emoji = exp.get("emoji","") or get_category_emoji(cat)
-            save_expense(date, amount, cat, desc, text)
-            lines.append(f"{emoji} *{desc}* — *{fmt(amount)} ₴*\n   _{get_category_emoji(cat)} {cat}_")
-            if is_new and cat not in [c for c,_ in new_cats_to_suggest]:
-                new_cats_to_suggest.append((cat, emoji))
-        if len(expenses) > 1:
-            total = sum(float(str(e.get("amount",0)).replace(",",".")) for e in expenses)
-            lines.append(f"\n💰 *Итого: {fmt(total)} ₴*")
-        cat0 = fix_cat((expenses[0].get("category") or "Другое"), keep_new=True)
-        sk = get_sum_key(month_recs)
-        cat_total = sum(float(r[sk]) for r in month_recs if fix_cat(r.get("Категория",""))==cat0 and r.get(sk))
-        if cat_total > 0:
-            lines.append(f"\n_{get_category_emoji(cat0)} {cat0} за месяц: *{fmt(cat_total)} ₴*_")
-        bs = get_budget_status(chat_id)
-        if bs:
-            pct = bs["percent"]
-            if pct >= 90: lines.append(f"\n🔴 *Бюджет на {pct}%!*")
-            elif pct >= 70: lines.append(f"\n🟡 Бюджет на {pct}%")
-        set_ctx(chat_id, last_action="expense")
-        # Предлагаем сохранить новые категории
-        if new_cats_to_suggest and update is not None:
-            await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-            for new_cat, new_emoji in new_cats_to_suggest:
-                em = new_emoji or get_category_emoji(new_cat)
-                kb = inline_kb([
-                    [(f"✅ Добавить «{new_cat}»", f"savecat_{new_cat}")],
-                    [("Нет, не нужно", "savecat_skip")],
-                ])
-                await update.message.reply_text(
-                    f"💡 Новая категория {em} *{new_cat}* — добавить в список?",
-                    parse_mode="Markdown", reply_markup=kb)
-            return None
-        return "\n".join(lines)
-
-    elif action == "expense_delete":
-        desc_hint = route.get("description","").lower() if route.get("description") else ""
-        amount_hint = route.get("amount")
-        cat_hint = route.get("category","").lower() if route.get("category") else ""
-        try:
-            all_recs = get_all_records()
-            sh = get_sheet()
-            sk = get_sum_key(all_recs)
-            for i, r in enumerate(reversed(all_recs), 1):
-                row_idx = len(all_recs) - i + 2
-                desc_ok = desc_hint in r.get("Описание","").lower() if desc_hint else True
-                amt_ok = str(int(float(amount_hint))) in str(r.get(sk,"")) if amount_hint else True
-                cat_ok = cat_hint in r.get("Категория","").lower() if cat_hint else True
-                if desc_ok and amt_ok and cat_ok:
-                    sh.delete_rows(row_idx); _invalidate("sheet1")
-                    return f"🗑 Запись *{r.get('Описание','?')}* — *{r.get(sk,'?')} ₴* удалена."
-            return "🤔 Не нашёл такую запись."
-        except Exception as e:
-            logger.error(f"expense_delete: {e}"); return "❌ Не удалось удалить запись."
-
-    elif action == "debt_new":
+    if action == "debt_new":
         name = str(route.get("name","")).strip().capitalize()
         ams = route.get("amounts",[])
         if not ams:
@@ -2454,7 +1394,6 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
                 if a.get("currency","UAH") == "UAH":
                     a["currency"] = detected_cur
         interest = float(route.get("interest", 0) or 0)
-        # Проверяем процент из текста если LLM не распознал
         if not interest:
             m_interest = re.search(r"под\s+(\d+(?:[.,]\d+)?)\s*%", text, re.IGNORECASE)
             if m_interest:
@@ -2469,42 +1408,35 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
                 else: ex_ams.append(na)
             debts[existing]["amounts"] = ex_ams
             if interest: debts[existing]["interest"] = interest
-            update_debt_amounts(existing, ex_ams)
+            ok = update_debt_amounts(existing, ex_ams)
             set_ctx(chat_id, last_name=name, last_action="debt_add")
-            return f"➕ *{name}* — долг обновлён\n💰 Итого: {format_amounts(ex_ams)}"
+            warn = "" if ok else "\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
+            return f"➕ *{name}* — долг обновлён\n💰 Итого: {format_amounts(ex_ams)}{warn}"
         note = route.get("note","")
         debt_counter[0] += 1
         did = str(debt_counter[0])
         date_str = datetime.now(KYIV_TZ).strftime("%d.%m.%Y")
         debts[did] = {"name":name,"amounts":ams,"date":date_str,"note":note,"interest":interest}
-        save_debt(did, name, ams, date_str, note, interest)
-        context.job_queue.run_once(send_debt_reminder, when=get_reminder_interval(chat_id),
-            data={"debt_id":did,"chat_id":chat_id}, name=f"debt_{did}")
+        _debt_new_ok = save_debt(did, name, ams, date_str, note, interest)
+        _arm_debt_reminder(context.job_queue, did, chat_id, get_reminder_interval(chat_id))
         set_ctx(chat_id, last_name=name, last_action="debt_new")
         note_str = f"\n📝 {note}" if note else ""
         interest_str = f"\n📈 Процент: *{interest}% в месяц*" if interest else ""
 
-        # Если процент не указан — предлагаем кнопки с рыночными ставками
         if not interest and update is not None:
-            # Определяем валюту для правильных ставок
             main_cur = ams[0].get("currency","UAH") if ams else "UAH"
             try:
                 credit_rates = await fetch_credit_rates()
                 rates_info = credit_rates.get(main_cur, credit_rates["UAH"])
-                mmin = rates_info["monthly_min"]
-                mmax = rates_info["monthly_max"]
-                sym = rates_info["label"]
-                # Строим варианты: банковский, средний, высокий, без процента
-                opt_low = round(mmin, 1)
-                opt_mid = round((mmin + mmax) / 2, 1)
-                opt_high = round(mmax, 1)
+                mmin = rates_info["monthly_min"]; mmax = rates_info["monthly_max"]; sym = rates_info["label"]
+                opt_low = round(mmin, 1); opt_mid = round((mmin + mmax) / 2, 1); opt_high = round(mmax, 1)
             except:
-                sym = "₴" if main_cur == "UAH" else "$"
+                sym = CURRENCY_SYMBOLS.get(main_cur, "₴")
                 opt_low, opt_mid, opt_high = (2.0, 2.5, 3.0) if main_cur == "UAH" else (0.7, 1.0, 1.2)
                 mmin, mmax = (opt_low, opt_high)
-
+            warn_str = "" if _debt_new_ok else "\n\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
             base_msg = (f"💸 *Записал долг!*\n\n👤 *{name}* должен тебе:\n"
-                        f"💰 {format_amounts(ams)}{note_str}\n\n"
+                        f"💰 {format_amounts(ams)}{note_str}{warn_str}\n\n"
                         f"📈 *Добавить процент?*\n"
                         f"_Средние ставки по кредитам в {sym}: {mmin}–{mmax}%/мес_")
             kb = inline_kb([
@@ -2515,11 +1447,11 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
                  (f"🚫 Без процента", f"debt_rate_{did}_0")],
             ])
             await update.message.reply_text(base_msg, parse_mode="Markdown", reply_markup=kb)
-            await asyncio.sleep(0)  # даём время отправить
-            # Планируем напоминание
-            return None  # уже отправили
+            await asyncio.sleep(0)
+            return None
 
-        return (f"💸 *Записал долг!*\n\n👤 *{name}* должен тебе:\n💰 {format_amounts(ams)}{note_str}{interest_str}\n\n"
+        warn_str = "" if _debt_new_ok else "\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
+        return (f"💸 *Записал долг!*\n\n👤 *{name}* должен тебе:\n💰 {format_amounts(ams)}{note_str}{interest_str}{warn_str}\n\n"
                 f"_«ещё 500» — добавит к долгу_\n⏰ Напомню через {reminder_label(chat_id)}.")
 
     elif action == "debt_add":
@@ -2536,10 +1468,11 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
         if found: found["amount"] = float(found["amount"]) + amount
         else: ex_ams.append({"amount":amount,"currency":currency})
         debts[did]["amounts"] = ex_ams
-        update_debt_amounts(did, ex_ams)
+        ok = update_debt_amounts(did, ex_ams)
         sym = CURRENCY_SYMBOLS.get(currency,"₴")
         set_ctx(chat_id, last_name=debts[did]["name"], last_action="debt_add")
-        return f"➕ Добавил *{fmt(amount)} {sym}* к *{debts[did]['name']}*\n💰 Итого: {format_amounts(ex_ams)}"
+        warn = "" if ok else "\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
+        return f"➕ Добавил *{fmt(amount)} {sym}* к *{debts[did]['name']}*\n💰 Итого: {format_amounts(ex_ams)}{warn}"
 
     elif action == "debt_return":
         name = str(route.get("name", conv_ctx.get("last_name",""))).strip().capitalize()
@@ -2580,161 +1513,27 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
             ex_ams = []
             lines.append("💰 Вернул всё!")
         if not ex_ams:
-            debts.pop(did); mark_paid(did); lines.append("\n🎉 *Долг полностью закрыт!*")
+            debts.pop(did)
+            ok = mark_paid(did)
+            lines.append("\n🎉 *Долг полностью закрыт!*")
         else:
-            debts[did]["amounts"] = ex_ams; update_debt_amounts(did, ex_ams)
+            debts[did]["amounts"] = ex_ams
+            ok = update_debt_amounts(did, ex_ams)
             lines.append(f"\n📊 Остаток: {format_amounts(ex_ams)}")
+        if not ok:
+            lines.append("⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._")
         set_ctx(chat_id, last_name=d["name"], last_action="debt_return")
         return "\n".join(lines)
-
-    elif action == "budget_set":
-        budget = float(str(route.get("amount",0)).replace(",","."))
-        if budget <= 0: return "🤔 Не понял сумму бюджета."
-        save_setting(f"budget_{chat_id}", str(budget))
-        bs = get_budget_status(chat_id)
-        bar = "█"*(bs["percent"]//10) + "░"*(10-bs["percent"]//10) if bs else "░░░░░░░░░░"
-        pct = bs["percent"] if bs else 0
-        return f"💰 *Бюджет: {fmt(budget)} ₴*\n[{bar}] {pct}% использовано"
-
-    elif action == "salary_set":
-        day = int(route.get("day",1))
-        amount = route.get("amount")
-        if not 1 <= day <= 31: return "🤔 Не понял день зарплаты."
-        set_salary_info(chat_id, day, float(amount) if amount else None)
-        amt_str = f" — *{fmt(float(amount))} ₴*" if amount else ""
-        return f"💵 *Зарплата: {day}-е число*{amt_str}"
-
-    elif action == "goal_new":
-        name = route.get("name","Цель")
-        target = float(str(route.get("amount",0)).replace(",","."))
-        emoji_g = route.get("emoji","🎯")
-        if target <= 0: return "🤔 Не понял сумму цели."
-        goal_counter[0] += 1
-        gid = str(goal_counter[0])
-        date_str = datetime.now(KYIV_TZ).strftime("%d.%m.%Y")
-        goals[gid] = {"name":name,"target":target,"saved":0.0,"date":date_str,"emoji":emoji_g}
-        save_goal_to_sheet(gid, name, target, 0, date_str, emoji_g)
-        bar = build_goal_bar(0, target)
-        return (f"{emoji_g} *Цель: {name}*\n[{bar}] 0%\n0 / {fmt(target)} ₴\n\n"
-                f"_«Отложил 500» — буду отслеживать!_")
-
-    elif action == "goal_deposit":
-        amount = float(str(route.get("amount",0)).replace(",","."))
-        goal_name = route.get("goal_name","")
-        if not goals: return "🎯 Целей нет. Создай: «Накопить на отпуск 60000»"
-        if len(goals) == 1: gid = list(goals.keys())[0]
-        elif goal_name:
-            gid = next((k for k,g in goals.items() if goal_name.lower() in g["name"].lower()), list(goals.keys())[0])
-        else:
-            kb = [[(f"{g['emoji']} {g['name']}", f"goal_add_{gid}_{amount}")] for gid, g in goals.items()]
-            await update.message.reply_text(f"💰 *{fmt(amount)} ₴* — к какой цели?",
-                parse_mode="Markdown", reply_markup=inline_kb(kb))
-            return None
-        g = goals[gid]
-        g["saved"] = min(g["saved"] + amount, g["target"])
-        update_goal_saved(gid, g["saved"])
-        pct = min(int(g["saved"]/g["target"]*100),100)
-        bar = build_goal_bar(g["saved"], g["target"])
-        msg = f"🎯 *{g['name']}*\n[{bar}] {pct}%\n{fmt(g['saved'])} / {fmt(g['target'])} ₴"
-        if g["saved"] >= g["target"]:
-            msg += "\n\n🎉 *Цель достигнута!* Поздравляю!"
-            goals.pop(gid); close_goal(gid)
-        return msg
-
-    elif action == "convert":
-        amount = float(str(route.get("amount", 0)).replace(",", "."))
-        from_cur = route.get("from_currency", "USD").upper()
-        to_cur = route.get("to_currency", "UAH").upper()
-
-        t = text.lower()
-        if re.search(r"\bв\s+(долар\w*|доллар\w*|бакс\w*|usd|\$)", t) and \
-           not re.search(r"долар\w*|доллар\w*|бакс\w*|usd|\$", t.split("в")[0]):
-            from_cur = "UAH"
-            to_cur = "USD"
-        elif re.search(r"\bв\s+(євро\w*|евро\w*|eur\b|€)", t) and \
-             not re.search(r"євро\w*|евро\w*|eur\b|€", t.split("в")[0]):
-            from_cur = "UAH"
-            to_cur = "EUR"
-        elif re.search(r"\bв\s+(гривн\w*|грн\b|₴|uah\b)", t):
-            to_cur = "UAH"
-            if from_cur == "UAH":
-                if re.search(r"долар\w*|доллар\w*|бакс\w*|usd|\$", t):
-                    from_cur = "USD"
-                elif re.search(r"євро\w*|евро\w*|eur\b|€", t):
-                    from_cur = "EUR"
-
-        rates = await fetch_nbu_rates()
-
-        if to_cur == "UAH":
-            rate = rates.get(from_cur, 1.0)
-            result = amount * rate
-            from_sym = CURRENCY_SYMBOLS.get(from_cur, from_cur)
-            return f"💱 *{fmt(amount)} {from_sym}* = *{fmt(result)} ₴*\n_(курс НБУ: {rate:.2f} ₴/{from_sym})_"
-        elif from_cur == "UAH":
-            rate = rates.get(to_cur, 1.0)
-            if rate == 0: return "❌ Не удалось получить курс."
-            result = amount / rate
-            to_sym = CURRENCY_SYMBOLS.get(to_cur, to_cur)
-            return f"💱 *{fmt(amount)} ₴* = *{result:.2f} {to_sym}*\n_(курс НБУ: {rate:.2f} ₴/{to_sym})_"
-        else:
-            rate_from = rates.get(from_cur, 1.0)
-            rate_to = rates.get(to_cur, 1.0)
-            uah = amount * rate_from
-            result = uah / rate_to if rate_to else 0
-            from_sym = CURRENCY_SYMBOLS.get(from_cur, from_cur)
-            to_sym = CURRENCY_SYMBOLS.get(to_cur, to_cur)
-            return f"💱 *{fmt(amount)} {from_sym}* = *{result:.2f} {to_sym}*\n_(через гривну по курсу НБУ)_"
-
-    elif action == "category_add":
-        name = route.get("name","").strip().capitalize()
-        emoji_c = route.get("emoji","")
-        if not name: return "🤔 Не понял название категории."
-        save_user_category(name, emoji_c)
-        em = EMOJI_MAP.get(name, get_category_emoji(name))
-        return f"✅ Категория {em} *{name}* добавлена!\nТеперь пиши: «{name} 1500»"
-
-
-    elif action == "expense_edit":
-        old_cat = route.get("old_category","")
-        new_cat = route.get("new_category","").strip().capitalize()
-        amount = route.get("amount")
-        desc_hint = route.get("description","").lower() if route.get("description") else ""
-        if new_cat and new_cat not in get_all_categories(): save_user_category(new_cat)
-        try:
-            all_recs = get_all_records()
-            sh = get_sheet()
-            sk = get_sum_key(all_recs)
-            for i, r in enumerate(reversed(all_recs), 1):
-                row_idx = len(all_recs) - i + 2
-                cat_ok = old_cat.lower() in r.get("Категория","").lower() if old_cat else True
-                amt_ok = str(int(float(amount))) in str(r.get(sk,"")) if amount else True
-                desc_ok = desc_hint in r.get("Описание","").lower() if desc_hint else True
-                if cat_ok and amt_ok and desc_ok:
-                    headers = sh.row_values(1)
-                    cat_col = headers.index("Категория") + 1 if "Категория" in headers else 3
-                    sh.update_cell(row_idx, cat_col, new_cat)
-                    _invalidate("sheet1")
-                    amt_str = f" {fmt(float(amount))} ₴" if amount else ""
-                    return f"✏️ Запись{amt_str}: *{old_cat or '?'}* → {get_category_emoji(new_cat)} *{new_cat}*"
-            return f"🤔 Не нашёл запись в категории *{old_cat}*."
-        except Exception as e:
-            logger.error(f"expense_edit: {e}"); return "❌ Не удалось обновить запись."
 
     elif action == "debt_remind_schedule":
         name_raw = str(route.get("name", conv_ctx.get("last_name",""))).strip()
         sched_text = str(route.get("schedule_text", text))
-        # Нечёткий поиск среди активных долгов
-        did = None
         name_low = name_raw.lower()
-        # 1. Точное совпадение
         did = next((k for k,d in debts.items() if d["name"].lower() == name_low), None)
-        # 2. Частичное совпадение
         if not did:
             did = next((k for k,d in debts.items() if name_low in d["name"].lower() or d["name"].lower() in name_low), None)
-        # 3. По первым 3 символам
         if not did and len(name_low) >= 3:
             did = next((k for k,d in debts.items() if d["name"].lower().startswith(name_low[:3]) or name_low.startswith(d["name"].lower()[:3])), None)
-        # 4. Последний добавленный долг
         if not did and debts:
             did = list(debts.keys())[-1]
         if not did: return "🤔 Нет активных долгов."
@@ -2764,9 +1563,7 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
         if not did and debts: did = list(debts.keys())[-1]
         if not did: return "🤔 Нет активных долгов."
         d = debts[did]
-        for job in context.job_queue.get_jobs_by_name(f"debt_{did}"): job.schedule_removal()
-        context.job_queue.run_once(send_debt_reminder, when=timedelta(minutes=minutes),
-            data={"debt_id":did,"chat_id":chat_id}, name=f"debt_{did}")
+        _arm_debt_reminder(context.job_queue, did, chat_id, timedelta(minutes=minutes))
         if minutes < 60: label = f"{int(minutes)} минут"
         elif minutes == 60: label = "1 час"
         elif minutes < 1440: label = f"{int(minutes//60)} часов"
@@ -2775,88 +1572,93 @@ async def execute_action(route: dict, update, context, chat_id: int, text: str, 
         set_ctx(chat_id, last_name=d["name"], last_action="debt_remind")
         return f"⏰ Напомню о долге *{d['name']}* через *{label}*."
 
-    elif action == "installment_new":
-        name = str(route.get("name","Рассрочка")).strip().capitalize()
-        total = float(str(route.get("total",0)).replace(",","."))
-        monthly = float(str(route.get("monthly",0)).replace(",","."))
-        months = int(route.get("months", 1))
-        if total <= 0: return "🤔 Не понял сумму рассрочки. Пример: «Рассрочка Колёса 12000 на 12 месяцев 1000»"
-        if monthly <= 0 and months > 0: monthly = round(total / months, 2)
-        if months <= 0 and monthly > 0: months = round(total / monthly)
-        installment_counter[0] += 1
-        iid = str(installment_counter[0])
-        date_str = datetime.now(KYIV_TZ).strftime("%d.%m.%Y")
-        installments[iid] = {"name":name,"total":total,"monthly":monthly,"paid":0.0,"payments_left":months,"date":date_str}
-        save_installment_to_sheet(iid, name, total, monthly, 0, months, date_str)
-        bar = "░" * 10
-        return (f"💳 *Рассрочка: {name}*\n\n[{bar}] 0%\n"
-                f"Выплачено: 0 / {fmt(total)} ₴\n"
-                f"Ежемесячно: *{fmt(monthly)} ₴* × {months} платежей\n\n"
-                f"_Напиши «оплатил рассрочку {name}» когда внесёшь платёж_")
-
-    elif action == "installment_pay":
-        name_hint = str(route.get("name","")).lower().strip()
-        amount = float(str(route.get("amount",0)).replace(",","."))
-        # Нечёткий поиск по имени рассрочки
-        iid = None
-        if name_hint:
-            # Пробуем точное совпадение, потом частичное
-            for k, v in installments.items():
-                if name_hint in v["name"].lower() or v["name"].lower() in name_hint:
-                    iid = k; break
-            # Если не нашли — пробуем посимвольно (колёс → Колёса)
-            if not iid:
-                for k, v in installments.items():
-                    inst_words = v["name"].lower().split()
-                    hint_words = name_hint.split()
-                    if any(hw[:4] in iw or iw[:4] in hw for hw in hint_words for iw in inst_words):
-                        iid = k; break
-        if not iid and installments:
-            iid = list(installments.keys())[-1]  # последняя рассрочка как fallback
-        if not iid: return "💳 Нет активных рассрочек. Добавь: «Рассрочка Колёса 12000 на 12 месяцев 1000»"
-        inst = installments[iid]
-        pay = amount if amount > 0 else inst["monthly"]
-        inst["paid"] = min(inst["paid"] + pay, inst["total"])
-        inst["payments_left"] = max(inst["payments_left"] - 1, 0)
-        update_installment_in_sheet(iid, inst["paid"], inst["payments_left"])
-        date = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-        save_expense(date, pay, "Рассрочка", f"Рассрочка {inst['name']}", text)
-        pct = min(int(inst["paid"] / inst["total"] * 100), 100) if inst["total"] > 0 else 0
-        bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
-        msg = (f"✅ *Платёж по рассрочке «{inst['name']}»*\n\n"
-               f"💳 {fmt(pay)} ₴ внесено\n[{bar}] {pct}%\n"
-               f"Выплачено: {fmt(inst['paid'])} / {fmt(inst['total'])} ₴\n"
-               f"Осталось платежей: {inst['payments_left']}")
-        if inst["paid"] >= inst["total"]:
-            update_installment_in_sheet(iid, inst["paid"], 0, "закрыта")
-            installments.pop(iid)
-            msg += "\n\n🎉 *Рассрочка полностью выплачена!*"
-        return msg
-
     elif action == "recurring_new":
         name = str(route.get("name","Платёж")).strip().capitalize()
         amount = float(str(route.get("amount",0)).replace(",","."))
         day = int(route.get("day", 1))
-        category = str(route.get("category","Регулярный платёж")).strip() or "Регулярный платёж"
-        emoji_r = str(route.get("emoji","🔄")).strip() or "🔄"
+        note = str(route.get("note","") or "")
         if amount <= 0: return "🤔 Не понял сумму. Пример: «Учёба каждый месяц 24го 3000»"
         if not 1 <= day <= 31: return "🤔 Не понял день месяца."
         _recurring_counter[0] += 1
         rid = str(_recurring_counter[0])
-        recurring[rid] = {"name":name,"amount":amount,"day":day,"category":category,"emoji":emoji_r}
-        save_recurring_to_sheet(rid, name, amount, day, category, emoji_r)
+        recurring[rid] = {"name":name,"amount":amount,"day":day,"note":note,"last_fired":""}
+        ok = save_recurring_to_sheet(rid, name, amount, day, note)
+        warn = "" if ok else "\n\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
         return (f"🔄 *Регулярный платёж добавлен!*\n\n"
-                f"{emoji_r} *{name}* — {fmt(amount)} ₴\n"
-                f"📅 Каждое *{day}-е* число\n"
-                f"_{category}_\n\n"
-                f"_Буду автоматически записывать трату каждый месяц {day}-го числа_")
+                f"💳 *{name}* — {fmt(amount)} ₴\n"
+                f"📅 Каждое *{day}-е* число{warn}\n\n"
+                f"_Напомню за день до срока_")
+
+    elif action == "recurring_debt_new":
+        name = str(route.get("name","")).strip().capitalize()
+        amount = float(str(route.get("amount",0)).replace(",","."))
+        day = int(route.get("day", 1))
+        note = str(route.get("note","") or "")
+        currency = route.get("currency","UAH")
+        detected_cur = _detect_currency(text)
+        if detected_cur != "UAH" and currency == "UAH":
+            currency = detected_cur
+        if not name or amount <= 0:
+            return "🤔 Не понял кому и сколько. Пример: «Саня должен скидывать 2000 каждый месяц 5го»"
+        if not 1 <= day <= 31: return "🤔 Не понял день месяца."
+        _recurring_debts_counter[0] += 1
+        rid = str(_recurring_debts_counter[0])
+        recurring_debts[rid] = {"name":name,"amount":amount,"day":day,"currency":currency,"note":note,"last_fired":""}
+        ok = save_recurring_debt_to_sheet(rid, name, amount, day, currency, note)
+        sym = CURRENCY_SYMBOLS.get(currency,"₴")
+        warn = "" if ok else "\n\n⚠️ _Не удалось сразу записать в таблицу — попробую ещё раз автоматически._"
+        return (f"🔁 *Регулярный долг добавлен!*\n\n"
+                f"👤 *{name}* должен присылать *{fmt(amount)} {sym}* каждое *{day}-е* число{warn}\n\n"
+                f"_Буду автоматически прибавлять этот долг каждый месяц, если {name} не скинул_")
+
+    elif action == "convert":
+        amount = float(str(route.get("amount", 0)).replace(",", "."))
+        from_cur = route.get("from_currency", "USD").upper()
+        to_cur = route.get("to_currency", "UAH").upper()
+
+        t = text.lower()
+        if re.search(r"\bв\s+(долар\w*|доллар\w*|бакс\w*|usd|\$)", t) and \
+           not re.search(r"долар\w*|доллар\w*|бакс\w*|usd|\$", t.split("в")[0]):
+            from_cur = "UAH"; to_cur = "USD"
+        elif re.search(r"\bв\s+(євро\w*|евро\w*|eur\b|€)", t) and \
+             not re.search(r"євро\w*|евро\w*|eur\b|€", t.split("в")[0]):
+            from_cur = "UAH"; to_cur = "EUR"
+        elif re.search(r"\bв\s+(крон\w*|kč|czk\b)", t) and \
+             not re.search(r"крон\w*|kč|czk\b", t.split("в")[0]):
+            from_cur = "UAH"; to_cur = "CZK"
+        elif re.search(r"\bв\s+(гривн\w*|грн\b|₴|uah\b)", t):
+            to_cur = "UAH"
+            if from_cur == "UAH":
+                if re.search(r"долар\w*|доллар\w*|бакс\w*|usd|\$", t): from_cur = "USD"
+                elif re.search(r"євро\w*|евро\w*|eur\b|€", t): from_cur = "EUR"
+                elif re.search(r"крон\w*|kč|czk\b", t): from_cur = "CZK"
+
+        rates = await fetch_nbu_rates()
+        if to_cur == "UAH":
+            rate = rates.get(from_cur, 1.0)
+            result = amount * rate
+            from_sym = CURRENCY_SYMBOLS.get(from_cur, from_cur)
+            return f"💱 *{fmt(amount)} {from_sym}* = *{fmt(result)} ₴*\n_(курс НБУ: {rate:.2f} ₴/{from_sym})_"
+        elif from_cur == "UAH":
+            rate = rates.get(to_cur, 1.0)
+            if rate == 0: return "❌ Не удалось получить курс."
+            result = amount / rate
+            to_sym = CURRENCY_SYMBOLS.get(to_cur, to_cur)
+            return f"💱 *{fmt(amount)} ₴* = *{result:.2f} {to_sym}*\n_(курс НБУ: {rate:.2f} ₴/{to_sym})_"
+        else:
+            rate_from = rates.get(from_cur, 1.0)
+            rate_to = rates.get(to_cur, 1.0)
+            uah = amount * rate_from
+            result = uah / rate_to if rate_to else 0
+            from_sym = CURRENCY_SYMBOLS.get(from_cur, from_cur)
+            to_sym = CURRENCY_SYMBOLS.get(to_cur, to_cur)
+            return f"💱 *{fmt(amount)} {from_sym}* = *{result:.2f} {to_sym}*\n_(через гривну по курсу НБУ)_"
 
     elif action == "question":
         q = route.get("text", text)
-        return await ai_chat_response(chat_id, q)
+        return await ai_answer(q)
 
     return None
-
 
 async def process(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
     chat_id = update.effective_chat.id
@@ -2871,9 +1673,8 @@ async def process(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
         for route in regex_actions:
             try:
                 result = await execute_action(route, update, context, chat_id, text, conv_ctx)
-                if result:
-                    responses.append(result)
-                handled = True  # execute_action вызвано — действие обработано
+                if result: responses.append(result)
+                handled = True
             except Exception as e:
                 logger.error(f"regex execute_action {route.get('action')}: {e}")
         if responses:
@@ -2881,7 +1682,6 @@ async def process(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
             await update.message.reply_text(combined if len(combined) <= 4096 else responses[0], parse_mode="Markdown")
         if handled:
             return
-        # handled=False значит все execute_action упали с ошибкой — падаем в LLM
 
     actions = await route_message(text, chat_id, conv_ctx)
     logger.info(f"Router: '{text[:50]}' → {[a.get('action') for a in actions]}")
@@ -2891,16 +1691,13 @@ async def process(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     set_ctx(chat_id, last_messages=last_msgs[-10:])
 
     responses = []
-    llm_handled = False  # хотя бы одно LLM-действие обработано
+    llm_handled = False
     for route in actions:
         action_name = route.get("action","unknown")
-        if action_name == "unknown":
-            continue
+        if action_name == "unknown": continue
         try:
             result = await execute_action(route, update, context, chat_id, text, conv_ctx)
-            if result:
-                responses.append(result)
-            # Действие обработано (даже если вернуло None — напр. debt_new с кнопками)
+            if result: responses.append(result)
             llm_handled = True
         except Exception as e:
             logger.error(f"execute_action {route.get('action')}: {e}")
@@ -2913,52 +1710,19 @@ async def process(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
             for r in responses: await update.message.reply_text(r, parse_mode="Markdown")
         return
 
-    # Если LLM обработал (но вернул None — значит сам отправил сообщение) — не идём дальше
     if llm_handled:
         return
 
-    if not responses:
-        if NON_EXPENSE_PATTERNS.search(text):
-            responses.append("ℹ️ Пополнение счёта или перевод — не трата, ничего не записал.\n\n"
-                           "Если хочешь записать трату, напиши например: «Кофе 85»")
-        else:
-            expenses = parse_expenses(text)
-            if expenses:
-                date = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-                lines = ["✅ *Записано!*\n"]
-                new_cats_fallback = []
-                for exp in expenses:
-                    amount = float(str(exp.get("amount",0)))
-                    if amount <= 0: continue
-                    raw_cat = (exp.get("category") or "").strip()
-                    cat = fix_cat(raw_cat, keep_new=True) if raw_cat else "Прочее"
-                    is_new = cat not in get_all_categories()
-                    desc = exp.get("description","—")
-                    emoji = exp.get("emoji","")
-                    save_expense(date, amount, cat, desc, text)
-                    lines.append(f"{emoji} *{desc}* — *{fmt(amount)} ₴*\n   _{get_category_emoji(cat)} {cat}_")
-                    if is_new and cat not in [c for c,_ in new_cats_fallback]:
-                        new_cats_fallback.append((cat, emoji or get_category_emoji(cat)))
-                await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-                for new_cat, new_emoji in new_cats_fallback:
-                    em = new_emoji or get_category_emoji(new_cat)
-                    kb = inline_kb([
-                        [(f"✅ Добавить «{new_cat}»", f"savecat_{new_cat}")],
-                        [("Нет, не нужно", "savecat_skip")],
-                    ])
-                    await update.message.reply_text(
-                        f"💡 Новая категория {em} *{new_cat}* — добавить в список?",
-                        parse_mode="Markdown", reply_markup=kb)
-            else:
-                await update.message.reply_text(
-                    "🤔 Не понял. Попробуй:\n"
-                    "• *Трата:* «Кофе 85» или «Бензин 1200»\n"
-                    "• *Долг:* «Дал Саше 500» (Саша должен тебе)\n"
-                    "• *Возврат:* «Саша вернул 500»\n"
-                    "• *Вопрос:* «Сколько потратил на еду?»",
-                    parse_mode="Markdown"
-                )
-
+    await update.message.reply_text(
+        "🤔 Не понял. Попробуй:\n"
+        "• *Долг:* «Дал Саше 500» (Саша должен тебе)\n"
+        "• *Возврат:* «Саша вернул 500»\n"
+        "• *Регулярный долг:* «Саня должен скидывать 2000 каждый месяц 5го»\n"
+        "• *Регулярный платёж:* «Учёба каждый месяц 24го 3000»\n"
+        "• *Курс:* «100 баксов в гривны»\n"
+        "• *Вопрос:* «Сколько мне всего должны?»",
+        parse_mode="Markdown"
+    )
 
 # ── CALLBACK ─────────────────────────────────────────────────────────────────
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2970,165 +1734,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def send(text, **kw):
         await context.bot.send_message(chat_id=chat_id, text=text, **kw)
 
-    # ── НОВЫЙ HANDLER: выбор категории для голой суммы ───────────────────────
-    # callback_data формат: qcat_{category_index}_{amount}
-    if data.startswith("qcat_"):
-        parts = data.split("_", 2)  # ["qcat", index, amount]
-        if len(parts) == 3:
-            try:
-                cat_idx = int(parts[1])
-                amount = float(parts[2])
-                cats = get_all_categories()
-                if cat_idx >= len(cats):
-                    await query.edit_message_text("❌ Категория не найдена."); return
-                cat = cats[cat_idx]
-                emoji = get_category_emoji(cat)
-                date = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-                # Описание = название категории в нижнем регистре
-                desc = cat.lower()
-                save_expense(date, amount, cat, desc, str(amount))
-
-                # Считаем итог по категории за месяц
-                month_recs = get_current_month_records()
-                sk = get_sum_key(month_recs)
-                cat_total = sum(
-                    float(r[sk]) for r in month_recs
-                    if fix_cat(r.get("Категория", "")) == cat and r.get(sk)
-                )
-
-                msg = (
-                    f"✅ *Записано!*\n\n"
-                    f"{emoji} *{cat}* — *{fmt(amount)} ₴*"
-                )
-                if cat_total > 0:
-                    msg += f"\n\n_{emoji} {cat} за месяц: *{fmt(cat_total)} ₴*_"
-
-                # Проверка бюджета
-                bs = get_budget_status(chat_id)
-                if bs:
-                    pct = bs["percent"]
-                    if pct >= 90:
-                        msg += f"\n🔴 *Бюджет на {pct}%!*"
-                    elif pct >= 70:
-                        msg += f"\n🟡 Бюджет на {pct}%"
-
-                await query.edit_message_text(msg, parse_mode="Markdown")
-            except Exception as e:
-                logger.error(f"qcat callback error: {e}")
-                await query.edit_message_text("❌ Ошибка при сохранении. Попробуй ещё раз.")
-        return
-
-    if data.startswith("menu_"):
-        action = data[5:]
-        if action == "stats": await cmd_stats_inline(chat_id, context)
-        elif action == "budget": await cmd_budget_inline(chat_id, context)
-        elif action == "salary":
-            s = build_salary_status(chat_id)
-            await send(s or "💵 Зарплата не установлена.", parse_mode="Markdown")
-        elif action == "compare": await send("⏳ Сравниваю..."); await send(build_comparison(), parse_mode="Markdown")
-        elif action == "week": await send("⏳ Формирую..."); await send(build_weekly_report(), parse_mode="Markdown")
-        elif action == "month": await send("⏳ Формирую..."); await send(build_monthly_report(), parse_mode="Markdown")
-        elif action == "past":
-            await send("⏳ ИИ анализирует...")
-            await send(await build_past_self_ai(chat_id), parse_mode="Markdown")
-        elif action == "habits":
-            await send("⏳ ИИ ищет паттерны...")
-            await send(await build_habits_ai(), parse_mode="Markdown")
-        elif action == "rates":
-            await send("⏳ Запрашиваю курс...")
-            await send(await build_rates_msg(), parse_mode="Markdown")
-        elif action == "advice":
-            await send("⏳ ИИ готовит советы...")
-            await send(await build_advice_ai(chat_id), parse_mode="Markdown")
-        elif action == "reminder":
-            cur = reminder_label(chat_id)
-            await context.bot.send_message(chat_id=chat_id,
-                text=f"⏰ *Напоминания*\n\nТекущий: *{cur}*\n\nВыбери:", parse_mode="Markdown", reply_markup=REMINDER_KB)
-        elif action == "categories":
-            cats = get_all_categories()
-            lines = ["🏷 *Категории:*\n"] + [f"{get_category_emoji(c)} {c}" for c in cats]
-            if not _user_categories:
-                lines.append("\n_Добавь свою: «Добавь категорию Инвестиции»_")
-            await send("\n".join(lines), parse_mode="Markdown")
-        elif action == "installments":
-            msg = build_installments_msg()
-            if installments:
-                kb = inline_kb([[("💳 Внести платёж","inst_pay_menu"),("🗑 Закрыть","inst_close_menu")]])
-                await send(msg, parse_mode="Markdown", reply_markup=kb)
-            else:
-                await send(msg, parse_mode="Markdown")
-        elif action == "recurring":
-            msg = build_recurring_msg()
-            if recurring:
-                kb = inline_kb([[("🗑 Удалить платёж","recur_del_menu")]])
-                await send(msg, parse_mode="Markdown", reply_markup=kb)
-            else:
-                await send(msg, parse_mode="Markdown")
-        return
-
-    if data == "goal_deposit":
-        if not goals: await query.edit_message_text("🎯 Целей нет. Добавь: «Цель iPhone 25000»"); return
-        kb = [[(f"{g['emoji']} {g['name']}", f"goal_pick_{gid}")] for gid, g in goals.items()]
-        await query.edit_message_text("🎯 Выбери цель для пополнения:", reply_markup=inline_kb(kb)); return
-
-    if data.startswith("goal_pick_"):
-        gid = data[10:]
-        if gid not in goals: await query.edit_message_text("Цель не найдена."); return
-        context.user_data["goal_deposit_id"] = gid
-        g = goals[gid]
-        await query.edit_message_text(f"💰 Пополнение цели *{g['name']}*\nНапиши сумму в чат:", parse_mode="Markdown"); return
-
-    if data.startswith("goal_add_"):
-        parts = data.split("_")
-        gid = parts[2]; amount = float(parts[3])
-        if gid not in goals: return
-        g = goals[gid]
-        g["saved"] = min(g["saved"] + amount, g["target"])
-        update_goal_saved(gid, g["saved"])
-        pct = min(int(g["saved"]/g["target"]*100),100)
-        bar = build_goal_bar(g["saved"], g["target"])
-        msg = f"🎯 *{g['name']}*\n[{bar}] {pct}%\n{fmt(g['saved'])} / {fmt(g['target'])} ₴"
-        if g["saved"] >= g["target"]:
-            msg += "\n\n🎉 *Цель достигнута!*"
-            goals.pop(gid); close_goal(gid)
-        await query.edit_message_text(msg, parse_mode="Markdown"); return
-
-    if data == "goal_close":
-        if not goals: await query.edit_message_text("🎯 Целей нет."); return
-        kb = [[(f"🗑 {g['emoji']} {g['name']}", f"goal_del_{gid}")] for gid, g in goals.items()]
-        kb.append([("← Назад","back_goals")])
-        await query.edit_message_text("Какую цель закрыть?", reply_markup=inline_kb(kb)); return
-
-    if data.startswith("goal_del_"):
-        gid = data[9:]
-        if gid in goals:
-            g = goals.pop(gid); close_goal(gid)
-            await query.edit_message_text(f"🗑 Цель *{g['name']}* удалена.", parse_mode="Markdown"); return
-
-    if data == "back_goals":
-        await query.edit_message_text(build_goals_msg(), parse_mode="Markdown",
-            reply_markup=inline_kb([[("➕ Пополнить цель","goal_deposit"),("🗑 Закрыть цель","goal_close")]])); return
-
-    if data.startswith("reminder_") and not data.startswith("reminder_date"):
+    if data.startswith("reminder_"):
         days = int(data[9:])
         set_reminder_interval(chat_id, days)
         label = DAYS_LABELS.get(days, f"{days} дней")
         await query.edit_message_text(f"✅ Интервал установлен: *{label}*", parse_mode="Markdown"); return
-
-    # Старый quick_ handler оставлен для совместимости
-    if data.startswith("quick_"):
-        parts = data.split("_", 2)
-        if len(parts) == 3:
-            _, cat, amt_str = parts
-            amount = float(amt_str)
-            date = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-            emoji = get_category_emoji(cat)
-            desc = cat.lower()
-            save_expense(date, amount, cat, desc, str(amount))
-            await query.edit_message_text(
-                f"✅ *{fmt(amount)} ₴* записано!\n{emoji} _{cat}_",
-                parse_mode="Markdown")
-        return
 
     if data == "show_debts":
         if not debts: await query.edit_message_text("✅ Никто тебе не должен!"); return
@@ -3139,6 +1749,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb.append([(f"👤 {d['name']} — {amt}", f"debt_menu_{did}")])
         kb.append([("← Назад","back")])
         await query.edit_message_text("Выбери долг:", reply_markup=inline_kb(kb)); return
+
+    if data == "back":
+        msg = await build_debts_msg()
+        kb = inline_kb([[("✅ Отметить погашенным","show_debts")]]) if debts else None
+        await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=kb); return
 
     if data.startswith("debt_menu_"):
         did = data[10:]
@@ -3175,13 +1790,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"⏰ *Напоминание для {d['name']}*\n\nТекущее: *{cur_label}*\n\nВыбери интервал или день:",
             parse_mode="Markdown", reply_markup=kb); return
 
-    # ── Выбор процента при создании долга ────────────────────────────────────
     if data.startswith("debt_rate_"):
-        # формат: debt_rate_{did}_{value|custom|0}
-        # Используем rsplit чтобы не ломать did с цифрами
         prefix = "debt_rate_"
-        rest = data[len(prefix):]  # например "5_1.5" или "15_custom"
-        # Ищем последнее _ как разделитель did и value
+        rest = data[len(prefix):]
         last_sep = rest.rfind("_")
         if last_sep == -1:
             await query.edit_message_text("🤔 Ошибка данных."); return
@@ -3197,13 +1808,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Например: `2.5` = 2.5%/мес или `36` = 36%/год\n"
                 f"_Если указываешь годовой — напиши, например, «36 год»_",
                 parse_mode="Markdown"); return
-        try:
-            rate = float(val_str)
-        except:
-            rate = 0.0
+        try: rate = float(val_str)
+        except: rate = 0.0
         debts[did]["interest"] = rate
         update_debt_interest(did, rate)
-        logger.info(f"debt_rate callback: did={did}, val_str='{val_str}', rate={rate}")
         if rate > 0:
             ams = d.get("amounts", [])
             txt = (f"✅ *{d['name']}* — {format_amounts(ams)}\n"
@@ -3216,7 +1824,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(txt, parse_mode="Markdown"); return
 
     if data.startswith("dremsched_"):
-        # dremsched_{did}_weekday_{n}  или  dremsched_{did}_custom
         parts = data.split("_")
         did = parts[1]
         mode = parts[2] if len(parts) > 2 else ""
@@ -3248,9 +1855,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sched = {"type":"interval","days":days}
         sched_str = json.dumps(sched, ensure_ascii=False)
         save_setting(f"debt_schedule_{did}", sched_str)
-        for job in context.job_queue.get_jobs_by_name(f"debt_{did}"): job.schedule_removal()
-        context.job_queue.run_once(send_debt_reminder, when=timedelta(days=days),
-            data={"debt_id":did,"chat_id":chat_id}, name=f"debt_{did}")
+        _arm_debt_reminder(context.job_queue, did, chat_id, timedelta(days=days))
         label = DAYS_LABELS.get(days, f"{days} дней")
         save_setting(f"debt_reminder_{did}", label)
         await query.edit_message_text(f"✅ Напомню о *{d['name']}* через *{label}*.", parse_mode="Markdown"); return
@@ -3293,74 +1898,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         did = data[7:]
         if did in debts:
             d = debts[did]
-            for job in context.job_queue.get_jobs_by_name(f"debt_{did}"): job.schedule_removal()
-            context.job_queue.run_once(send_debt_reminder, when=get_reminder_interval(chat_id),
-                data={"debt_id":did,"chat_id":chat_id}, name=f"debt_{did}")
+            _arm_debt_reminder(context.job_queue, did, chat_id, get_reminder_interval(chat_id))
             await query.edit_message_text(f"⏰ Напомню о *{d['name']}* через {reminder_label(chat_id)}.", parse_mode="Markdown"); return
-
-    # ── savecat: сохранить новую категорию ──────────────────────────────────
-    if data == "savecat_skip":
-        await query.edit_message_text("👍 Ок, не добавляю."); return
-
-    if data.startswith("savecat_"):
-        cat_name = data[8:].strip()
-        if cat_name and cat_name.lower() not in [c.lower() for c in get_all_categories()]:
-            save_user_category(cat_name)
-            em = get_category_emoji(cat_name)
-            await query.edit_message_text(
-                f"✅ Категория {em} *{cat_name}* добавлена!\nПиши: «{cat_name} 500»",
-                parse_mode="Markdown")
-        else:
-            await query.edit_message_text(
-                f"ℹ️ Категория *{cat_name}* уже есть.", parse_mode="Markdown")
-        return
-
-    # ── Рассрочки ────────────────────────────────────────────────────────────
-    if data == "inst_pay_menu":
-        if not installments: await query.edit_message_text("💳 Рассрочек нет."); return
-        kb = [[(f"💳 {v['name']} ({fmt(v['monthly'])} ₴)", f"inst_pay_{k}")] for k,v in installments.items()]
-        kb.append([("← Назад","inst_back")])
-        await query.edit_message_text("Выбери рассрочку для платежа:", reply_markup=inline_kb(kb)); return
-
-    if data.startswith("inst_pay_"):
-        iid = data[9:]
-        if iid not in installments: await query.edit_message_text("Рассрочка не найдена."); return
-        inst = installments[iid]
-        pay = inst["monthly"]
-        inst["paid"] = min(inst["paid"] + pay, inst["total"])
-        inst["payments_left"] = max(inst["payments_left"] - 1, 0)
-        update_installment_in_sheet(iid, inst["paid"], inst["payments_left"])
-        date = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-        save_expense(date, pay, "Рассрочка", f"Рассрочка {inst['name']}", f"платёж рассрочка {inst['name']}")
-        pct = min(int(inst["paid"] / inst["total"] * 100), 100) if inst["total"] > 0 else 0
-        bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
-        msg = (f"✅ *Платёж {fmt(pay)} ₴* по «{inst['name']}» записан!\n\n"
-               f"[{bar}] {pct}%\nВыплачено: {fmt(inst['paid'])} / {fmt(inst['total'])} ₴\n"
-               f"Осталось платежей: {inst['payments_left']}")
-        if inst["paid"] >= inst["total"]:
-            update_installment_in_sheet(iid, inst["paid"], 0, "закрыта")
-            installments.pop(iid)
-            msg += "\n\n🎉 *Рассрочка выплачена!*"
-        await query.edit_message_text(msg, parse_mode="Markdown"); return
-
-    if data == "inst_close_menu":
-        if not installments: await query.edit_message_text("💳 Рассрочек нет."); return
-        kb = [[(f"🗑 {v['name']}", f"inst_close_{k}")] for k,v in installments.items()]
-        kb.append([("← Назад","inst_back")])
-        await query.edit_message_text("Какую рассрочку закрыть?", reply_markup=inline_kb(kb)); return
-
-    if data.startswith("inst_close_"):
-        iid = data[11:]
-        if iid in installments:
-            inst = installments.pop(iid)
-            update_installment_in_sheet(iid, inst["paid"], 0, "закрыта")
-            await query.edit_message_text(f"🗑 Рассрочка *{inst['name']}* закрыта.", parse_mode="Markdown")
-        return
-
-    if data == "inst_back":
-        msg = build_installments_msg()
-        kb = inline_kb([[("💳 Внести платёж","inst_pay_menu"),("🗑 Закрыть","inst_close_menu")]])
-        await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=kb); return
 
     # ── Регулярные платежи ───────────────────────────────────────────────────
     if data == "recur_del_menu":
@@ -3376,12 +1915,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"🗑 Платёж *{r['name']}* удалён.", parse_mode="Markdown")
         return
 
-    # ── menu_installments / menu_recurring ────────────────────────────────────
-    if data == "back":
-        await query.edit_message_text("Выбери раздел:", reply_markup=inline_kb([
-            [("💰 Финансы","menu_stats"),("📊 Аналитика","menu_week")],
-            [("💸 Долги","show_debts"),("🎯 Цели","back_goals")],
-        ])); return
+    # ── Регулярные долги ──────────────────────────────────────────────────────
+    if data == "recdebt_del_menu":
+        if not recurring_debts: await query.edit_message_text("🔁 Регулярных долгов нет."); return
+        kb = [[(f"🗑 {v['name']} ({fmt(v['amount'])} {CURRENCY_SYMBOLS.get(v.get('currency','UAH'),'₴')}, {v['day']}-е)", f"recdebt_del_{k}")] for k,v in recurring_debts.items()]
+        await query.edit_message_text("Какой регулярный долг удалить?", reply_markup=inline_kb(kb)); return
+
+    if data.startswith("recdebt_del_"):
+        rid = data[12:]
+        if rid in recurring_debts:
+            r = recurring_debts.pop(rid)
+            delete_recurring_debt_from_sheet(rid)
+            await query.edit_message_text(f"🗑 Регулярный долг *{r['name']}* удалён.", parse_mode="Markdown")
+        return
 
 
 # ── MAIN ─────────────────────────────────────────────────────────────────────
@@ -3389,10 +1935,8 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
     for cmd, handler in [
-        ("start",cmd_start),("stats",cmd_stats),("week",cmd_week),
-        ("month",cmd_month),("budget",cmd_budget),("salary",cmd_salary),
-        ("debts",cmd_debts),("reminder",cmd_reminder),("goals",cmd_goals),
-        ("rates",cmd_rates),("installments",cmd_installments),("recurring",cmd_recurring),
+        ("start",cmd_start),("debts",cmd_debts),("recdebts",cmd_recdebts),
+        ("recurring",cmd_recurring),("rates",cmd_rates),("reminder",cmd_reminder),
     ]:
         app.add_handler(CommandHandler(cmd, handler))
 
@@ -3400,22 +1944,26 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    import time
     load_settings(); time.sleep(1)
-    load_user_categories(); time.sleep(1)
     load_debts(); time.sleep(1)
-    load_goals(); time.sleep(1)
-    load_installments(); time.sleep(1)
-    load_recurring()
+    load_recurring(); time.sleep(1)
+    load_recurring_debts()
 
     if CHAT_ID and app.job_queue:
-        app.job_queue.run_daily(send_weekly_insight,    time=dtime(19, 0, tzinfo=KYIV_TZ), days=(4,), data={"chat_id": CHAT_ID})
-        app.job_queue.run_daily(send_morning_briefing,  time=dtime(9,  0, tzinfo=KYIV_TZ), data={"chat_id": CHAT_ID})
-        app.job_queue.run_daily(fire_recurring_payments,time=dtime(9,  5, tzinfo=KYIV_TZ), data={"chat_id": CHAT_ID})
-        # Восстанавливаем напоминания о долгах после рестарта
+        # Напоминание о регулярных платежах за день до срока
+        app.job_queue.run_daily(remind_recurring_payments, time=dtime(10, 0, tzinfo=KYIV_TZ), data={"chat_id": CHAT_ID})
+        # Автоначисление регулярных долгов
+        app.job_queue.run_daily(fire_recurring_debts, time=dtime(9, 10, tzinfo=KYIV_TZ), data={"chat_id": CHAT_ID})
+        # Дублируем проверку сразу при старте — важно для ноутбука, который может
+        # быть выключен именно в момент срабатывания расписания
+        app.job_queue.run_once(remind_recurring_payments, when=15, data={"chat_id": CHAT_ID})
+        app.job_queue.run_once(fire_recurring_debts, when=20, data={"chat_id": CHAT_ID})
+        # Подстраховка от обрывов сети
+        app.job_queue.run_repeating(resync_to_sheets, interval=1200, first=60)
+        # Восстановление персональных напоминаний о долгах
         restore_debt_reminders(app.job_queue)
 
-    logger.info("AI-агент запущен! v5.8 🤖")
+    logger.info("Бот 'Долги и платежи' запущен! 🤖")
     app.run_polling()
 
 if __name__ == "__main__":
