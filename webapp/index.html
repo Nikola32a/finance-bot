@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Долги и платежи</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-secondary-bg-color, #f1f2f6);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
+    --text: var(--tg-theme-text-color, #191919);
+    --hint: var(--tg-theme-hint-color, #8a8f98);
+    --link: var(--tg-theme-link-color, #2481cc);
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --danger: var(--tg-theme-destructive-text-color, #e5484d);
+    --sep: color-mix(in srgb, var(--hint) 22%, transparent);
+    --good: #0a9b22;
+    --s-given: #257de0;  /* выдал — синий */
+    --s-back:  #f47230;  /* вернули — оранжевый */
+    --radius: 14px;
+  }
+  [data-theme="dark"] { --s-given: #338ced; --s-back: #e76624; --good: #0aac23; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { padding: 12px 12px calc(96px + env(safe-area-inset-bottom)); }
+  .num { font-variant-numeric: tabular-nums; }
+  h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+       color: var(--hint); margin: 20px 4px 8px; }
+  .card { background: var(--card); border-radius: var(--radius); padding: 14px; }
+  .muted { color: var(--hint); font-size: 13px; }
+
+  /* Итоги */
+  .hero .label { color: var(--hint); font-size: 13px; }
+  .hero .big { font-size: 32px; font-weight: 700; letter-spacing: -.02em; margin: 2px 0 6px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--bg); border-radius: 999px; padding: 4px 10px; font-size: 13px; }
+  .chip b { font-weight: 600; }
+
+  /* Вкладки */
+  .tabs { display: flex; background: var(--card); border-radius: 12px; padding: 3px; margin-top: 12px;
+          position: sticky; top: 0; z-index: 5; }
+  .tabs button { flex: 1; border: 0; background: none; color: var(--hint); font: inherit; font-weight: 600;
+                 font-size: 14px; padding: 8px 4px; border-radius: 9px; }
+  .tabs button.on { background: var(--accent); color: var(--accent-text); }
+
+  /* Список долгов */
+  .list { background: var(--card); border-radius: var(--radius); overflow: hidden; }
+  .row { padding: 12px 14px; border-bottom: 1px solid var(--sep); }
+  .row:last-child { border-bottom: 0; }
+  .row-top { display: flex; align-items: baseline; gap: 10px; cursor: pointer; }
+  .row-top .name { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-top .amt { font-weight: 600; text-align: right; white-space: nowrap; }
+  .row .sub { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 3px; }
+  .tag { font-size: 12px; color: var(--hint); }
+  .tag.pct { color: var(--good); }
+  .row .actions { display: none; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .row.open .actions { display: flex; }
+  .btn { border: 0; border-radius: 10px; padding: 8px 12px; font: inherit; font-size: 14px; font-weight: 600;
+         background: var(--bg); color: var(--link); }
+  .btn.primary { background: var(--accent); color: var(--accent-text); }
+  .btn.danger { color: var(--danger); }
+  .btn:disabled { opacity: .5; }
+  .empty { padding: 28px 14px; text-align: center; color: var(--hint); }
+
+  /* Кнопка добавления */
+  .fab { position: fixed; right: 16px; bottom: calc(18px + env(safe-area-inset-bottom)); z-index: 10;
+         width: 56px; height: 56px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-text);
+         font-size: 30px; line-height: 56px; box-shadow: 0 6px 18px rgba(0,0,0,.22); }
+
+  /* Нижний лист (формы) */
+  .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 20; display: none; }
+  .sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 21; background: var(--card);
+           border-radius: 18px 18px 0 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+           transform: translateY(105%); transition: transform .22s ease, visibility 0s .22s; visibility: hidden; max-height: 88vh; overflow: auto; }
+  .sheet.open { transform: none; visibility: visible; transition: transform .22s ease; }
+  .sheet h3 { margin: 0 0 12px; font-size: 18px; }
+  .seg { display: flex; background: var(--bg); border-radius: 10px; padding: 3px; margin-bottom: 12px; }
+  .seg button { flex: 1; border: 0; background: none; font: inherit; font-size: 13px; font-weight: 600; color: var(--hint);
+                padding: 7px 2px; border-radius: 8px; }
+  .seg button.on { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  label.f { display: block; margin-bottom: 10px; }
+  label.f span { display: block; font-size: 13px; color: var(--hint); margin: 0 0 4px 2px; }
+  input, select { width: 100%; font: inherit; font-size: 16px; color: var(--text); background: var(--bg);
+                  border: 1px solid transparent; border-radius: 10px; padding: 10px 12px; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); }
+  .pair { display: grid; grid-template-columns: 1fr 104px; gap: 8px; }
+  .amount-row { display: grid; grid-template-columns: 1fr 104px 40px; gap: 6px; margin-bottom: 6px; }
+  .err { color: var(--danger); font-size: 13px; min-height: 18px; margin: 2px 2px 8px; }
+  .sheet .go { width: 100%; padding: 13px; font-size: 16px; }
+
+  /* График */
+  .legend { display: flex; gap: 14px; font-size: 13px; color: var(--hint); margin: 0 0 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  .chart-wrap { position: relative; }
+  svg.chart { display: block; width: 100%; height: 190px; overflow: visible; }
+  svg.chart text { fill: var(--hint); font-size: 11px; }
+  svg.chart .grid { stroke: var(--sep); stroke-width: 1; }
+  svg.chart .hit { fill: transparent; }
+  svg.chart .col:hover .hit, svg.chart .col.on .hit { fill: color-mix(in srgb, var(--hint) 12%, transparent); }
+  .tip { position: absolute; pointer-events: none; background: var(--text); color: var(--card); font-size: 12px;
+         border-radius: 8px; padding: 6px 8px; white-space: nowrap; transform: translate(-50%, -100%); display: none; z-index: 3; }
+  table.mt { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+  table.mt th, table.mt td { padding: 5px 2px; text-align: right; border-top: 1px solid var(--sep); }
+  table.mt th:first-child, table.mt td:first-child { text-align: left; }
+  table.mt th { color: var(--hint); font-weight: 500; }
+
+  .ev { display: flex; gap: 10px; align-items: baseline; }
+  .ev .ico { width: 20px; text-align: center; }
+  .ev .what { flex: 1; min-width: 0; }
+  .ev .amt { white-space: nowrap; font-weight: 600; }
+  .ev .amt.back { color: var(--good); }
+  .filter { margin: 0 0 8px; }
+  .loader { text-align: center; color: var(--hint); padding: 40px 0; }
+  .toast { position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+           background: var(--text); color: var(--card); padding: 9px 14px; border-radius: 10px; font-size: 14px;
+           z-index: 40; display: none; max-width: 90vw; }
+</style>
+</head>
+<body>
+<div id="app"><div class="loader">Загружаю…</div></div>
+
+<button class="fab" id="fab" aria-label="Добавить">+</button>
+<div class="sheet-bg" id="sheetBg"></div>
+<div class="sheet" id="sheet"></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const tg = window.Telegram?.WebApp;
+const SYM = { UAH: "₴", USD: "$", EUR: "€", CZK: "Kč" };
+const CURS = ["UAH", "CZK", "EUR", "USD"];
+let S = null;                 // состояние с сервера
+let HIST = null;              // история (грузим лениво)
+let tab = "debts";
+let openRow = null;
+let histFilter = "";
+
+if (tg) {
+  tg.ready(); tg.expand();
+  document.documentElement.dataset.theme = tg.colorScheme;
+  tg.onEvent("themeChanged", () => { document.documentElement.dataset.theme = tg.colorScheme; render(); });
+  try { tg.setHeaderColor("secondary_bg_color"); tg.setBackgroundColor("secondary_bg_color"); } catch (e) {}
+} else if (matchMedia("(prefers-color-scheme: dark)").matches) {
+  document.documentElement.dataset.theme = "dark";
+}
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const fmt = (n, d = 0) => Number(n || 0).toLocaleString("ru-RU", { minimumFractionDigits: d, maximumFractionDigits: d }).replace(/,/g, ".");
+const money = (n, cur) => `${fmt(n, Math.abs(n) < 100 && n % 1 ? 2 : 0)} ${SYM[cur] || cur}`;
+const haptic = t => { try { tg?.HapticFeedback?.notificationOccurred(t); } catch (e) {} };
+function toast(msg) { const t = document.getElementById("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", 2200); }
+function confirmBox(msg) { return new Promise(r => tg?.showConfirm ? tg.showConfirm(msg, r) : r(confirm(msg))); }
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "Content-Type": "application/json",
+    "X-Telegram-Init-Data": tg?.initData || "", ...(opts.headers || {}) } });
+  let data = {}; try { data = await res.json(); } catch (e) {}
+  if (!res.ok) throw new Error(data.error === "unauthorized" ? "Нет доступа — открой дашборд из своего бота" : (data.error || `Ошибка ${res.status}`));
+  return data;
+}
+async function mutate(path, body, method = "POST") {
+  const data = await api(path, { method, body: body ? JSON.stringify(body) : undefined });
+  S = data; HIST = null; haptic("success"); render(); return data;
+}
+
+// ── Отрисовка ────────────────────────────────────────────────────────────────
+function render() {
+  if (!S) return;
+  const t = S.totals, app = document.getElementById("app");
+  const chips = CURS.filter(c => t.by_currency[c]).map(c => `<span class="chip num"><b>${money(t.by_currency[c], c)}</b></span>`).join("");
+  app.innerHTML = `
+    <div class="card hero">
+      <div class="label">Мне должны всего</div>
+      <div class="big num">${t.czk != null ? money(t.czk, "CZK") : money(t.uah, "UAH")}</div>
+      <div class="chips">
+        ${t.czk != null ? `<span class="chip num">≈ ${money(t.uah, "UAH")}</span>` : ""}
+        ${t.eur != null ? `<span class="chip num">≈ ${money(t.eur, "EUR")}</span>` : ""}
+      </div>
+      ${chips ? `<div class="muted" style="margin:10px 0 4px">По валютам (с %)</div><div class="chips">${chips}</div>` : ""}
+      <div class="muted" style="margin-top:10px">Курс НБУ: € ${fmt(S.rates.EUR, 2)} · $ ${fmt(S.rates.USD, 2)} · Kč ${fmt(S.rates.CZK, 3)} ₴ · ${esc(S.now)}</div>
+    </div>
+    <div class="tabs">
+      <button data-tab="debts" class="${tab === "debts" ? "on" : ""}">Долги · ${S.debts.length}</button>
+      <button data-tab="regular" class="${tab === "regular" ? "on" : ""}">Регулярные</button>
+      <button data-tab="history" class="${tab === "history" ? "on" : ""}">История</button>
+    </div>
+    <div id="tabBody">${tab === "debts" ? renderDebts() : tab === "regular" ? renderRegular() : renderHistory()}</div>`;
+  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; openRow = null; render();
+    if (tab === "history" && !HIST) loadHistory(); });
+  bindDebtRows();
+  if (tab === "history") bindChart();
+}
+
+function renderDebts() {
+  if (!S.debts.length) return `<h2>Мне должны</h2><div class="list"><div class="empty">Никто не должен 🎉<br>Нажми «+», чтобы записать долг</div></div>`;
+  return `<h2>Мне должны</h2><div class="list">${S.debts.map(d => {
+    const amt = d.amounts.map(a => money(a.total, a.currency)).join(" + ");
+    const accr = d.amounts.filter(a => a.accrued > 0).map(a => "+" + money(a.accrued, a.currency)).join(", ");
+    return `<div class="row ${openRow === d.id ? "open" : ""}" data-id="${esc(d.id)}">
+      <div class="row-top"><div class="name">${esc(d.name)}</div><div class="amt num">${esc(amt)}</div></div>
+      <div class="sub">
+        <span class="tag">📅 ${esc(d.date)} · ${d.days} дн.</span>
+        ${d.interest ? `<span class="tag pct">📈 ${fmt(d.interest, 2)}%/мес${accr ? " · " + esc(accr) : ""}</span>` : ""}
+        ${d.note ? `<span class="tag">📝 ${esc(d.note)}</span>` : ""}
+        ${d.reminder ? `<span class="tag">⏰ ${esc(d.reminder)}</span>` : ""}
+      </div>
+      <div class="actions">
+        <button class="btn primary" data-act="return">Вернул часть</button>
+        <button class="btn" data-act="add">Ещё дал</button>
+        <button class="btn" data-act="edit">Изменить</button>
+        <button class="btn" data-act="remind">Напомнить</button>
+        <button class="btn danger" data-act="close">Закрыть долг</button>
+      </div></div>`; }).join("")}</div>
+    <p class="muted" style="margin:8px 4px">Нажми на строку, чтобы открыть действия</p>`;
+}
+
+function bindDebtRows() {
+  document.querySelectorAll(".row[data-id]").forEach(row => {
+    const id = row.dataset.id, d = S.debts.find(x => x.id === id);
+    row.querySelector(".row-top").onclick = () => { openRow = openRow === id ? null : id; render(); };
+    row.querySelectorAll("[data-act]").forEach(b => b.onclick = async e => {
+      e.stopPropagation();
+      const act = b.dataset.act;
+      if (act === "return") openSheet(returnForm(d));
+      if (act === "add") openSheet(addForm(d));
+      if (act === "edit") openSheet(editForm(d));
+      if (act === "remind") openSheet(remindForm(d));
+      if (act === "close" && await confirmBox(`Закрыть долг ${d.name} полностью? Будет записано, что вернул всё.`)) {
+        try { await mutate(`/api/debts/${id}/return`, { all: true }); openRow = null; render(); toast("Долг закрыт"); }
+        catch (err) { toast(err.message); }
+      }
+    });
+  });
+}
+
+function renderRegular() {
+  const list = (items, kind, empty) => items.length ? `<div class="list">${items.map(r => `
+    <div class="row"><div class="row-top" style="cursor:default">
+      <div class="name">${esc(r.name)}</div><div class="amt num">${money(r.amount, r.currency)}</div></div>
+      <div class="sub"><span class="tag">📅 каждое ${r.day}-е число</span>
+        ${r.note ? `<span class="tag">📝 ${esc(r.note)}</span>` : ""}
+        ${r.last_fired ? `<span class="tag">последний раз ${esc(r.last_fired)}</span>` : ""}
+        <span style="flex:1"></span>
+        <button class="btn danger" style="padding:4px 10px" data-del="${kind}:${esc(r.id)}" data-name="${esc(r.name)}">Удалить</button></div>
+    </div>`).join("")}</div>` : `<div class="list"><div class="empty">${empty}</div></div>`;
+  setTimeout(() => document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    const [kind, id] = b.dataset.del.split(":");
+    if (!await confirmBox(`Удалить «${b.dataset.name}»?`)) return;
+    try { await mutate(`/api/recurring/${kind}/${id}`, null, "DELETE"); toast("Удалено"); } catch (e) { toast(e.message); }
+  }));
+  return `<h2>Регулярные долги · мне скидывают</h2>
+    ${list(S.recurring_debts, "debts", "Нет. Пример: Саня скидывает 2000 каждый месяц 5-го")}
+    <p class="muted" style="margin:6px 4px 0">Если в нужный день не отметить возврат, сумма сама добавится к долгу.</p>
+    <h2>Регулярные платежи · плачу я</h2>
+    ${list(S.recurring, "payments", "Нет. Пример: Учёба 3000 каждое 24-е")}
+    <p class="muted" style="margin:6px 4px 0">Бот напоминает за день до срока, в 10:00 по Брно.</p>`;
+}
+
+// ── История + график ─────────────────────────────────────────────────────────
+async function loadHistory() {
+  try { HIST = (await api("/api/history")).history || []; } catch (e) { HIST = []; toast(e.message); }
+  if (tab === "history") render();
+}
+const toUah = (amt, cur) => cur === "UAH" ? amt : amt * (S.rates[cur] || 0);
+const toMain = uah => S.rates.CZK ? uah / S.rates.CZK : uah;   // показываем в кронах
+const MAIN = () => S.rates.CZK ? "CZK" : "UAH";
+
+function monthly() {
+  const now = new Date(), months = [];
+  for (let i = 5; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    months.push({ key: `${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`,
+                  label: d.toLocaleDateString("ru-RU", { month: "short" }).replace(".", ""), given: 0, back: 0 }); }
+  for (const h of HIST || []) {
+    const m = String(h["Дата"] || "").slice(3, 10), row = months.find(x => x.key === m); if (!row) continue;
+    const v = toMain(toUah(Number(h["Сумма"]) || 0, h["Валюта"] || "UAH"));
+    if (h["Действие"] === "выдал" || h["Действие"] === "добавил") row.given += v;
+    if (h["Действие"] === "вернул") row.back += v;
+  }
+  return months;
+}
+
+function renderHistory() {
+  if (!HIST) return `<div class="loader">Загружаю историю…</div>`;
+  const months = monthly(), cur = MAIN();
+  const max = Math.max(1, ...months.flatMap(m => [m.given, m.back]));
+  const nice = (() => { const p = Math.pow(10, Math.floor(Math.log10(max))); return Math.ceil(max / p) * p; })();
+  const W = 340, H = 190, L = 4, B = 22, T = 8, cw = (W - L) / months.length, bw = Math.min(16, cw / 3.2);
+  const y = v => T + (H - T - B) * (1 - v / nice);
+  const bar = (x, v, color) => { if (v <= 0) return ""; const top = y(v), h = (H - B) - top, r = Math.min(4, h);
+    return `<path d="M${x},${H - B} V${top + r} Q${x},${top} ${x + r},${top} H${x + bw - r} Q${x + bw},${top} ${x + bw},${top + r} V${H - B} Z" fill="${color}"/>`; };
+  const grid = [0.5, 1].map(f => `<line class="grid" x1="${L}" x2="${W}" y1="${y(nice * f)}" y2="${y(nice * f)}"/>
+     <text x="${W}" y="${y(nice * f) - 3}" text-anchor="end">${fmt(nice * f)}</text>`).join("");
+  const cols = months.map((m, i) => { const cx = L + cw * i + cw / 2;
+    return `<g class="col" data-i="${i}"><rect class="hit" x="${L + cw * i + 2}" y="${T}" width="${cw - 4}" height="${H - T - B}" rx="6"/>
+      ${bar(cx - bw - 1, m.given, "var(--s-given)")}${bar(cx + 1, m.back, "var(--s-back)")}
+      <text x="${cx}" y="${H - 6}" text-anchor="middle">${esc(m.label)}</text></g>`; }).join("");
+  const people = [...new Set((HIST || []).map(h => h["Кто"]).filter(Boolean))].sort();
+  const rows = (HIST || []).filter(h => !histFilter || h["Кто"] === histFilter).slice(0, 150);
+  const icon = a => ({ "выдал": "💸", "добавил": "➕", "вернул": "✅", "закрыт": "🎉", "исправлено": "✏️" }[a] || "•");
+  return `<h2>Последние 6 месяцев · ${SYM[cur]}</h2>
+    <div class="card">
+      <div class="legend"><span><i style="background:var(--s-given)"></i>Дал в долг</span><span><i style="background:var(--s-back)"></i>Вернули</span></div>
+      <div class="chart-wrap"><svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${grid}
+        <line class="grid" x1="${L}" x2="${W}" y1="${H - B}" y2="${H - B}"/>${cols}</svg><div class="tip" id="tip"></div></div>
+      <table class="mt num"><tr><th>Месяц</th><th>Дал</th><th>Вернули</th></tr>
+        ${months.slice().reverse().map(m => `<tr><td>${esc(m.label)} ${m.key.slice(3)}</td><td>${fmt(m.given)}</td><td>${fmt(m.back)}</td></tr>`).join("")}</table>
+      <div class="muted" style="margin-top:8px">Пересчёт в ${SYM[cur]} по сегодняшнему курсу НБУ, поэтому суммы примерные.</div>
+    </div>
+    <h2>События</h2>
+    ${people.length ? `<select class="filter" id="hf"><option value="">Все</option>${people.map(p => `<option ${p === histFilter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>` : ""}
+    <div class="list">${rows.length ? rows.map(h => `<div class="row"><div class="ev">
+        <span class="ico">${icon(h["Действие"])}</span>
+        <div class="what"><b>${esc(h["Кто"])}</b> · ${esc(h["Действие"])}<div class="tag">${esc(h["Дата"])}${h["Примечание"] ? " · " + esc(h["Примечание"]) : ""}</div></div>
+        ${Number(h["Сумма"]) ? `<span class="amt num ${h["Действие"] === "вернул" ? "back" : ""}">${money(Number(h["Сумма"]), h["Валюта"] || "UAH")}</span>` : ""}
+      </div></div>`).join("") : `<div class="empty">История пока пустая — она начнёт заполняться с этой версии бота</div>`}</div>`;
+}
+
+function bindChart() {
+  const sel = document.getElementById("hf"); if (sel) sel.onchange = () => { histFilter = sel.value; render(); };
+  const tip = document.getElementById("tip"); if (!tip) return;
+  const months = monthly(), wrap = tip.parentElement, cur = MAIN();
+  wrap.querySelectorAll(".col").forEach(g => {
+    const show = () => { const m = months[+g.dataset.i], r = g.querySelector(".hit").getBoundingClientRect(), w = wrap.getBoundingClientRect();
+      wrap.querySelectorAll(".col").forEach(x => x.classList.toggle("on", x === g));
+      tip.innerHTML = `<b>${esc(m.label)}</b><br>Дал: ${money(m.given, cur)}<br>Вернули: ${money(m.back, cur)}`;
+      tip.style.left = Math.min(Math.max(r.left - w.left + r.width / 2, 60), w.width - 60) + "px"; tip.style.top = (r.top - w.top) + "px"; tip.style.display = "block"; };
+    g.addEventListener("mouseenter", show); g.addEventListener("click", show);
+    g.addEventListener("mouseleave", () => { tip.style.display = "none"; g.classList.remove("on"); });
+  });
+}
+
+// ── Формы ────────────────────────────────────────────────────────────────────
+const curSelect = (name, val = "CZK") => `<select name="${name}">${CURS.map(c => `<option value="${c}" ${c === val ? "selected" : ""}>${SYM[c]} ${c}</option>`).join("")}</select>`;
+
+function openSheet(f) {
+  const sh = document.getElementById("sheet"), bg = document.getElementById("sheetBg");
+  sh.innerHTML = `<h3>${f.title}</h3>${f.html}<div class="err" id="ferr"></div><button class="btn primary go" id="fgo">${f.button || "Сохранить"}</button>`;
+  bg.style.display = "block"; requestAnimationFrame(() => sh.classList.add("open"));
+  tg?.BackButton?.show();
+  f.bind?.(sh);
+  const go = sh.querySelector("#fgo");
+  go.onclick = async () => {
+    const err = sh.querySelector("#ferr"); err.textContent = ""; go.disabled = true;
+    try { const msg = await f.submit(sh); closeSheet(); if (msg) toast(msg); }
+    catch (e) { err.textContent = e.message; haptic("error"); }
+    finally { go.disabled = false; }
+  };
+  const first = sh.querySelector("input"); if (first && !f.noFocus) setTimeout(() => first.focus(), 250);
+}
+function closeSheet() {
+  document.getElementById("sheet").classList.remove("open");
+  document.getElementById("sheetBg").style.display = "none";
+  tg?.BackButton?.hide();
+}
+document.getElementById("sheetBg").onclick = closeSheet;
+tg?.BackButton?.onClick(closeSheet);
+const val = (sh, n) => sh.querySelector(`[name="${n}"]`)?.value?.trim() ?? "";
+
+function newForm(kind = "debt") {
+  const names = [...new Set(S.debts.map(d => d.name))];
+  const base = {
+    debt: { title: "Новый долг", html: `
+        <label class="f"><span>Кто должен</span><input name="name" list="names" placeholder="Саша" autocomplete="off">
+          <datalist id="names">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist></label>
+        <div class="pair"><label class="f"><span>Сумма</span><input name="amount" inputmode="decimal" placeholder="500"></label>
+          <label class="f"><span>Валюта</span>${curSelect("currency")}</label></div>
+        <label class="f"><span>Процент в месяц (необязательно)</span><input name="interest" inputmode="decimal" placeholder="0"></label>
+        <label class="f"><span>Примечание</span><input name="note" placeholder="за билеты"></label>
+        <p class="muted" style="margin:-2px 2px 8px">Если у человека уже есть долг, сумма добавится к нему.</p>`,
+      submit: async sh => { await mutate("/api/debts", { name: val(sh, "name"), amount: val(sh, "amount"), currency: val(sh, "currency"),
+        interest: val(sh, "interest") || 0, note: val(sh, "note") }); return "Записал"; } },
+    recdebt: { title: "Регулярный долг", html: `
+        <label class="f"><span>Кто скидывает</span><input name="name" placeholder="Саня"></label>
+        <div class="pair"><label class="f"><span>Сумма в месяц</span><input name="amount" inputmode="decimal"></label>
+          <label class="f"><span>Валюта</span>${curSelect("currency")}</label></div>
+        <label class="f"><span>Число месяца</span><input name="day" inputmode="numeric" placeholder="5"></label>
+        <label class="f"><span>Примечание</span><input name="note"></label>`,
+      submit: async sh => { await mutate("/api/recurring/debts", { name: val(sh, "name"), amount: val(sh, "amount"),
+        currency: val(sh, "currency"), day: val(sh, "day"), note: val(sh, "note") }); tab = "regular"; render(); return "Добавлено"; } },
+    payment: { title: "Регулярный платёж", html: `
+        <label class="f"><span>За что плачу</span><input name="name" placeholder="Учёба"></label>
+        <div class="pair"><label class="f"><span>Сумма</span><input name="amount" inputmode="decimal"></label>
+          <label class="f"><span>Валюта</span>${curSelect("currency")}</label></div>
+        <label class="f"><span>Число месяца</span><input name="day" inputmode="numeric" placeholder="24"></label>
+        <label class="f"><span>Примечание</span><input name="note"></label>`,
+      submit: async sh => { await mutate("/api/recurring/payments", { name: val(sh, "name"), amount: val(sh, "amount"),
+        currency: val(sh, "currency"), day: val(sh, "day"), note: val(sh, "note") }); tab = "regular"; render(); return "Добавлено"; } },
+  }[kind];
+  return { ...base, button: "Добавить",
+    html: `<div class="seg">${[["debt", "Долг"], ["recdebt", "Рег. долг"], ["payment", "Платёж"]].map(([k, l]) =>
+      `<button data-kind="${k}" class="${k === kind ? "on" : ""}">${l}</button>`).join("")}</div>` + base.html,
+    bind: sh => sh.querySelectorAll("[data-kind]").forEach(b => b.onclick = () => openSheet(newForm(b.dataset.kind))) };
+}
+
+function returnForm(d) {
+  const main = d.amounts[0];
+  return { title: `${d.name} вернул`, button: "Записать возврат", html: `
+    <p class="muted" style="margin:-4px 2px 12px">Сейчас: ${d.amounts.map(a => money(a.amount, a.currency)).join(" + ")}</p>
+    <div class="pair"><label class="f"><span>Сколько вернул</span><input name="amount" inputmode="decimal" placeholder="${fmt(main.amount)}"></label>
+      <label class="f"><span>Валюта</span><select name="currency">${d.amounts.map(a => `<option value="${a.currency}">${SYM[a.currency]} ${a.currency}</option>`).join("")}</select></label></div>`,
+    submit: async sh => { await mutate(`/api/debts/${d.id}/return`, { amount: val(sh, "amount"), currency: val(sh, "currency") });
+      return S.debts.find(x => x.id === d.id) ? "Возврат записан" : "Долг закрыт 🎉"; } };
+}
+function addForm(d) {
+  return { title: `Ещё дал: ${d.name}`, button: "Добавить к долгу", html: `
+    <div class="pair"><label class="f"><span>Сумма</span><input name="amount" inputmode="decimal"></label>
+      <label class="f"><span>Валюта</span>${curSelect("currency", d.amounts[0]?.currency)}</label></div>`,
+    submit: async sh => { await mutate("/api/debts", { name: d.name, amount: val(sh, "amount"), currency: val(sh, "currency") }); return "Добавлено"; } };
+}
+function editForm(d) {
+  const amountRow = a => `<div class="amount-row"><input name="a_amount" inputmode="decimal" value="${a ? a.amount : ""}">
+     ${curSelect("a_cur", a ? a.currency : "CZK").replace('name="a_cur"', 'name="a_cur" class="acur"')}
+     <button class="btn danger" type="button" data-rm>✕</button></div>`;
+  return { title: `Изменить: ${d.name}`, noFocus: true, html: `
+    <label class="f"><span>Имя</span><input name="name" value="${esc(d.name)}"></label>
+    <label class="f"><span>Суммы (без процентов)</span></label><div id="ams">${d.amounts.map(amountRow).join("")}</div>
+    <button class="btn" type="button" id="addAm" style="margin:0 0 12px">+ валюта</button>
+    <div class="pair"><label class="f"><span>Дата выдачи</span><input name="date" value="${esc(d.date)}" placeholder="ДД.ММ.ГГГГ"></label>
+      <label class="f"><span>% в месяц</span><input name="interest" inputmode="decimal" value="${d.interest || 0}"></label></div>
+    <label class="f"><span>Примечание</span><input name="note" value="${esc(d.note)}"></label>
+    <p class="muted" style="margin:-2px 2px 8px">Это исправление записи. Если человек вернул деньги, используй «Вернул часть», так возврат попадёт в историю.</p>`,
+    bind: sh => {
+      const wire = () => sh.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => b.parentElement.remove());
+      sh.querySelector("#addAm").onclick = () => { sh.querySelector("#ams").insertAdjacentHTML("beforeend", amountRow(null)); wire(); };
+      wire();
+    },
+    submit: async sh => {
+      const amounts = [...sh.querySelectorAll(".amount-row")].map(r => ({ amount: r.querySelector("input").value, currency: r.querySelector("select").value }))
+        .filter(a => String(a.amount).trim() !== "");
+      await mutate(`/api/debts/${d.id}/edit`, { name: val(sh, "name"), date: val(sh, "date"), interest: val(sh, "interest") || 0,
+        note: val(sh, "note"), amounts });
+      return "Сохранено"; } };
+}
+function remindForm(d) {
+  const opts = [[1, "через 1 день"], [3, "через 3 дня"], [7, "через неделю"], [14, "через 2 недели"], [30, "через месяц"]];
+  return { title: `Напомнить о долге ${d.name}`, button: "Поставить напоминание", noFocus: true, html: `
+    ${d.reminder ? `<p class="muted" style="margin:-4px 2px 12px">Сейчас: ${esc(d.reminder)}</p>` : ""}
+    <label class="f"><span>Когда</span><select name="days">${opts.map(([v, l]) => `<option value="${v}" ${v === 7 ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <p class="muted" style="margin:-2px 2px 8px">Напоминание по дням недели или числам месяца можно поставить в чате: «напоминай о долге Саши каждую среду».</p>`,
+    submit: async sh => { await mutate(`/api/debts/${d.id}/remind`, { days: val(sh, "days") }); return "Напомню"; } };
+}
+
+document.getElementById("fab").onclick = () => S && openSheet(newForm(tab === "regular" ? "recdebt" : "debt"));
+
+// ── Старт ────────────────────────────────────────────────────────────────────
+(async () => {
+  try { S = await api("/api/state"); render(); }
+  catch (e) { document.getElementById("app").innerHTML = `<div class="card empty">${esc(e.message)}</div>`;
+              document.getElementById("fab").style.display = "none"; }
+})();
+</script>
+</body>
+</html>
